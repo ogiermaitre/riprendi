@@ -7,7 +7,9 @@ use clap::{ArgGroup, Parser};
 use reprise::SessionBuilder;
 use std::path::PathBuf;
 
-/// High-performance downloader with resume support and strict verification.
+/// Command-line arguments definition.
+///
+/// Uses `clap` to parse arguments and create a help message.
 #[derive(Parser, Debug)]
 #[command(author, version, about, long_about = None)]
 #[command(group(

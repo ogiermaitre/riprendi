@@ -15,7 +15,9 @@ pub trait Verifier: Send + Sync {
     /// Returns `Ok(true)` if verification succeeds, `Ok(false)` if checks fail (e.g. hash mismatch),
     /// and `Err` if a systemic error occurs (e.g. file not found).
     ///
-    /// Optional `pb` allow updating UI on progress.
+    /// # Arguments
+    /// * `path` - The path to the file to verify.
+    /// * `pb` - Optional progress bar to update during verification.
     async fn verify(&self, path: &Path, pb: Option<&ProgressBar>) -> anyhow::Result<bool>;
 }
 
@@ -53,7 +55,8 @@ impl<R: AsyncRead + Unpin> AsyncRead for ProgressReader<R> {
 }
 
 /// A verifier that strictly matches the file size on disk against an expected value.
-/// Primarily used to verify `Content-Length`.
+///
+/// Primarily used to verify `Content-Length` headers from HTTP responses.
 pub struct LengthVerifier {
     expected_length: u64,
 }
@@ -74,7 +77,8 @@ impl Verifier for LengthVerifier {
 }
 
 /// A stub verifier for generic archive checks.
-/// Currently just returns true.
+///
+/// **Note**: This is currently a stub and always returns true.
 pub struct ArchiveVerifier {
     // Stub for now
 }
@@ -99,7 +103,10 @@ impl Verifier for ArchiveVerifier {
 }
 
 /// A verifier that attempts to decompress a Gzip file to ensure its integrity.
-/// It streams the file through a Gzip decoder; if the stream completes successfully, the file is valid.
+///
+/// It streams the file through a [`GzipDecoder`] (using `async-compression`)
+/// and discards the output. If the stream completes successfully without errors,
+/// the file is considered valid.
 pub struct GzVerifier;
 
 impl GzVerifier {
@@ -143,6 +150,8 @@ impl Verifier for GzVerifier {
 }
 
 /// A verifier that attempts to decompress a Bzip2 file to ensure its integrity.
+///
+/// Similar to [`GzVerifier`], but for `.bz2` files.
 pub struct Bz2Verifier;
 
 impl Bz2Verifier {

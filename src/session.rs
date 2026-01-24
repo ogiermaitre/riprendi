@@ -12,24 +12,24 @@ use crate::verifier::{Bz2Verifier, GzVerifier, Verifier};
 /// that applies to all downloads initiated from it.
 pub struct Session {
     /// Resuable HTTP client (internally manages connection pooling).
-    pub client: reqwest::Client,
+    pub(crate) client: reqwest::Client,
     /// Global semaphore to limit concurrent TCP connections across all tasks.
-    pub global_semaphore: Arc<Semaphore>,
+    pub(crate) global_semaphore: Arc<Semaphore>,
     /// How often to save the state file during download (currently unused in logic, but good for future).
-    pub save_state_interval: Duration,
+    pub(crate) save_state_interval: Duration,
 
-    /// Default chunk size for segmented downloads.
-    pub chunk_size: u64,
-    /// Whether to display a progress bar.
-    pub show_progress: bool,
+    /// Default chunk size for segmented downloads in bytes.
+    pub(crate) chunk_size: u64,
+    /// Whether to display a progress bar (using `indicatif`).
+    pub(crate) show_progress: bool,
     /// Whether to print a summary to stdout after completion.
-    pub show_summary: bool,
+    pub(crate) show_summary: bool,
     /// Multi-progress bar manager for handling multiple concurrent progress bars.
-    pub multi_progress: Option<MultiProgress>,
+    pub(crate) multi_progress: Option<MultiProgress>,
     /// The maximum number of concurrent connections allowed globally.
-    pub global_max_connections: usize,
-    /// Whether to automatically verify known formats
-    pub verify_formats: bool,
+    pub(crate) global_max_connections: usize,
+    /// Whether to automatically verify known formats (e.g. gzip) after download.
+    pub(crate) verify_formats: bool,
 }
 
 /// Builder for customization of a `Session`.
@@ -60,6 +60,13 @@ impl Default for SessionBuilder {
 }
 
 impl SessionBuilder {
+    /// Creates a new `SessionBuilder` with default values.
+    ///
+    /// # Defaults
+    /// - `global_max_connections`: 10
+    /// - `chunk_size`: 5MB
+    /// - `follow_redirects`: true
+    /// - `show_progress`: false
     pub fn new() -> Self {
         Self::default()
     }
@@ -71,6 +78,8 @@ impl SessionBuilder {
     }
 
     /// Set the maximum number of concurrent connections allowed globally for this session.
+    ///
+    /// This semaphore is shared across all downloads initiated by the session.
     pub fn global_max_connections(mut self, max: usize) -> Self {
         self.global_max_connections = max;
         self
@@ -145,8 +154,27 @@ impl SessionBuilder {
 }
 
 impl Session {
-    /// Executes a fully configured `DownloadJob`.
-    /// This is the most flexible way to start a download.
+    /// Returns the configured chunk size in bytes.
+    pub fn chunk_size(&self) -> u64 {
+        self.chunk_size
+    }
+
+    /// Returns the interval for saving state.
+    pub fn save_state_interval(&self) -> Duration {
+        self.save_state_interval
+    }
+
+    /// Returns the global maximum number of concurrent connections.
+    pub fn global_max_connections(&self) -> usize {
+        self.global_max_connections
+    }
+    /// Executes a fully configured [`DownloadJob`].
+    ///
+    /// This is the most flexible way to start a download, allowing full control over
+    /// verification strategies, output paths, and per-job settings.
+    ///
+    /// Returns a tuple containing the [`DownloadSummary`] and an optional [`ProgressBar`]
+    /// (if `show_progress` was enabled).
     pub async fn execute(
         &self,
         job: DownloadJob,
@@ -189,6 +217,8 @@ impl Session {
     }
 
     /// Executes multiple jobs concurrently, respecting the global connection limit.
+    ///
+    /// This uses `futures::future::join_all` to run all jobs in parallel.
     pub async fn execute_all(
         &self,
         jobs: Vec<DownloadJob>,
@@ -198,6 +228,12 @@ impl Session {
     }
 
     /// Helper to download a single URL to an optional path (convenience wrapper).
+    ///
+    /// This constructs a default [`DownloadJob`] from the arguments and executes it.
+    ///
+    /// # Arguments
+    /// * `url` - The target URL.
+    /// * `output_path` - Optional local path. If `None`, derived from the URL's file name.
     pub async fn download(
         &self,
         url: String,

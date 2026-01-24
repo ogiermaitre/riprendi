@@ -26,7 +26,7 @@ async fn test_builder_configuration() {
     // user_agent and follow_redirects are baked into `client`, so hard to assert directly without inspection or private field access.
     // However, I can assert `session.save_state_interval`, `session.chunk_size` and semaphore permits.
 
-    assert_eq!(session.chunk_size, 1024);
-    assert_eq!(session.save_state_interval, Duration::from_secs(10));
-    assert_eq!(session.global_semaphore.available_permits(), 50);
+    assert_eq!(session.chunk_size(), 1024);
+    assert_eq!(session.save_state_interval(), Duration::from_secs(10));
+    assert_eq!(session.global_max_connections(), 50);
 }

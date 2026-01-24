@@ -41,6 +41,12 @@ pub struct DownloadSummary {
 
 impl DownloadSummary {
     /// Prints a human-readable summary of the download to stdout.
+    ///
+    /// Includes inputs like:
+    /// - Status (Downloaded/Skipped)
+    /// - Metadata (Size, Path)
+    /// - Performance (Duration, Speed)
+    /// - Verification results
     pub fn print(&self) {
         let file_size_display = match self.total_size {
             Some(len) => {
@@ -106,7 +112,7 @@ impl std::fmt::Debug for DownloadJob {
     }
 }
 
-/// A builder for constructing `DownloadJob`s cleanly.
+/// A builder for constructing [`DownloadJob`]s cleanly.
 pub struct DownloadJobBuilder {
     url: String,
     output_path: Option<PathBuf>,
@@ -129,7 +135,9 @@ impl DownloadJobBuilder {
         self
     }
 
-    /// add a verifier to the chain (e.g. SHA256, Gzip check).
+    /// Add a verifier to the chain (e.g. SHA256, Gzip check).
+    ///
+    /// Multiple verifiers can be added; they will be executed in order.
     pub fn add_verifier(mut self, verifier: Arc<dyn Verifier>) -> Self {
         self.verifiers.push(verifier);
         self
@@ -181,7 +189,13 @@ impl DownloadTask {
     }
 
     /// Executes the download task.
-    /// handles HEAD requests, file pre-allocation, state loading, and choosing between single/segmented strategies.
+    ///
+    /// This method manages the entire download lifecycle:
+    /// 1. HEAD request to determine file size and capabilities.
+    /// 2. File pre-allocation and checking existing state.
+    /// 3. Decision between segmented vs single-threaded strategy.
+    /// 4. Execution of the download loop.
+    /// 5. Post-download verification.
     pub async fn run(self) -> anyhow::Result<(DownloadSummary, Option<ProgressBar>)> {
         let start_time = std::time::Instant::now();
         let url = self.job.url.clone();

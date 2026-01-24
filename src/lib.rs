@@ -5,10 +5,14 @@
 //!
 //! ## Modules
 //!
-//! - [`session`]: The main entry point for configuring and executing downloads.
-//! - [`task`]: Defines the units of work (`DownloadJob`, `DownloadTask`) and their results (`DownloadSummary`).
-//! - [`verifier`]: Traits and implementations for file integrity checking (e.g., Size, Gzip).
-//! - [`state`]: Internal state management for download resumption.
+//!
+//! ## Core Components
+//!
+//! - [`Session`]: The main entry point for configuring and executing downloads.
+//! - [`DownloadJob`]: Defines the work to be done.
+//! - [`DownloadSummary`]: The result of a completed download.
+//! - [`Verifier`]: Trait for file integrity checking (e.g., [`LengthVerifier`], [`GzVerifier`]).
+//!
 //!
 //! ## Example
 //!
@@ -27,13 +31,14 @@
 //! }
 //! ```
 
-pub mod session;
-pub mod state;
-pub mod task;
-pub mod verifier;
+mod session;
+mod state;
+mod task;
+mod verifier;
 
 // Re-exports for convenience
 pub use session::{Session, SessionBuilder};
 pub use state::DownloadState;
-pub use task::{DownloadJob, DownloadJobBuilder, DownloadStatus, DownloadSummary, DownloadTask};
+// DownloadTask is internal engine, not for public use.
+pub use task::{DownloadJob, DownloadJobBuilder, DownloadStatus, DownloadSummary};
 pub use verifier::{ArchiveVerifier, Bz2Verifier, GzVerifier, LengthVerifier, Verifier};
