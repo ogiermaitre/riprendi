@@ -5,6 +5,7 @@ use std::time::Duration;
 use tokio::sync::Semaphore;
 
 use crate::task::{DownloadJob, DownloadSummary, DownloadTask};
+use crate::verifier::{Bz2Verifier, GzVerifier, Verifier};
 
 /// The central manager for download operations.
 /// Holds shared resources (like the HTTP client and connection semaphore) and configuration
@@ -27,6 +28,8 @@ pub struct Session {
     pub multi_progress: Option<MultiProgress>,
     /// The maximum number of concurrent connections allowed globally.
     pub global_max_connections: usize,
+    /// Whether to automatically verify known formats
+    pub verify_formats: bool,
 }
 
 /// Builder for customization of a `Session`.
@@ -38,6 +41,7 @@ pub struct SessionBuilder {
     follow_redirects: bool,
     show_progress: bool,
     show_summary: bool,
+    verify_formats: bool,
 }
 
 impl Default for SessionBuilder {
@@ -50,6 +54,7 @@ impl Default for SessionBuilder {
             follow_redirects: true,
             show_progress: false,
             show_summary: false,
+            verify_formats: false,
         }
     }
 }
@@ -101,6 +106,12 @@ impl SessionBuilder {
         self
     }
 
+    /// Enable automatic verification of known formats
+    pub fn verify_formats(mut self, verify: bool) -> Self {
+        self.verify_formats = verify;
+        self
+    }
+
     /// Finalize the builder and create the `Session`.
     pub fn build(self) -> anyhow::Result<Session> {
         let policy = if self.follow_redirects {
@@ -128,6 +139,7 @@ impl SessionBuilder {
             } else {
                 None
             },
+            verify_formats: self.verify_formats,
         })
     }
 }
@@ -191,10 +203,26 @@ impl Session {
         url: String,
         output_path: Option<PathBuf>,
     ) -> anyhow::Result<(DownloadSummary, Option<ProgressBar>)> {
+        let mut verifiers: Vec<Arc<dyn Verifier>> = Vec::new();
+
+        if self.verify_formats {
+            let filename = if let Some(path) = &output_path {
+                path.to_string_lossy().to_string()
+            } else {
+                url.split('/').last().unwrap_or("").to_string()
+            };
+
+            if filename.ends_with(".gz") {
+                verifiers.push(Arc::new(GzVerifier::new()));
+            } else if filename.ends_with(".bz2") {
+                verifiers.push(Arc::new(Bz2Verifier::new()));
+            }
+        }
+
         let job = DownloadJob {
             url,
             output_path,
-            verifiers: Vec::new(),
+            verifiers,
         };
         self.execute(job).await
     }

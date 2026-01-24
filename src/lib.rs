@@ -36,4 +36,4 @@ pub mod verifier;
 pub use session::{Session, SessionBuilder};
 pub use state::DownloadState;
 pub use task::{DownloadJob, DownloadJobBuilder, DownloadStatus, DownloadSummary, DownloadTask};
-pub use verifier::{ArchiveVerifier, GzVerifier, LengthVerifier, Verifier};
+pub use verifier::{ArchiveVerifier, Bz2Verifier, GzVerifier, LengthVerifier, Verifier};

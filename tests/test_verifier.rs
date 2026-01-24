@@ -18,7 +18,7 @@ async fn test_verify_valid_gz() {
     encoder.shutdown().await.unwrap();
 
     let verifier = GzVerifier::new();
-    let result = verifier.verify(&file_path).await;
+    let result = verifier.verify(&file_path, None).await;
 
     assert!(result.is_ok());
     assert!(result.unwrap());
@@ -37,7 +37,7 @@ async fn test_verify_invalid_gz() {
     file.write_all(b"This is not a gzip file").await.unwrap();
 
     let verifier = GzVerifier::new();
-    let result = verifier.verify(&file_path).await;
+    let result = verifier.verify(&file_path, None).await;
 
     // Result should be Ok(false) because it's a verification failure, not a system error
     assert!(result.is_ok());

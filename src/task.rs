@@ -35,6 +35,8 @@ pub struct DownloadSummary {
     pub duration: Duration,
     /// The outcome of the operation.
     pub status: DownloadStatus,
+    /// Whether verification was performed and passed.
+    pub verified: bool,
 }
 
 impl DownloadSummary {
@@ -64,6 +66,13 @@ impl DownloadSummary {
         );
         println!("Size:   {}", file_size_display);
         println!("Time:   {:.2?}", self.duration);
+
+        if self.verified {
+            println!("Verify: Passed");
+        } else {
+            println!("Verify: Skipped");
+        }
+
         if let Some(len) = self.total_size {
             if self.duration.as_secs_f64() > 0.0 && self.status != DownloadStatus::Skipped {
                 let speed_mbps = (len as f64 / 1024.0 / 1024.0) / self.duration.as_secs_f64();
@@ -268,6 +277,7 @@ impl DownloadTask {
                                 total_size: Some(len),
                                 duration: start_time.elapsed(),
                                 status: DownloadStatus::Skipped,
+                                verified: false,
                             },
                             self.pb,
                         ));
@@ -316,6 +326,7 @@ impl DownloadTask {
                                 total_size: Some(len),
                                 duration: start_time.elapsed(),
                                 status: DownloadStatus::Skipped,
+                                verified: false,
                             },
                             self.pb,
                         ));
@@ -336,11 +347,12 @@ impl DownloadTask {
 
         // 5. Verification
         let duration = start_time.elapsed();
+        let mut verified = false;
 
         // Standard Check: LengthVerifier (Mandatory if content_length known)
         if let Some(expected_len) = content_length {
             let verifier = LengthVerifier::new(expected_len);
-            if !verifier.verify(&output_path).await? {
+            if !verifier.verify(&output_path, None).await? {
                 anyhow::bail!(
                     "Length verification failed. Expected {} bytes.",
                     expected_len
@@ -349,16 +361,27 @@ impl DownloadTask {
         }
 
         // Custom Checks (Gzip, etc.)
-        for verifier in &self.job.verifiers {
-            if !verifier.verify(&output_path).await? {
-                anyhow::bail!("Custom verification failed.");
+        if !self.job.verifiers.is_empty() {
+            if let Some(pb) = &self.pb {
+                pb.set_message("Verifying...");
             }
+
+            for verifier in &self.job.verifiers {
+                if !verifier.verify(&output_path, self.pb.as_ref()).await? {
+                    anyhow::bail!("Custom verification failed.");
+                }
+            }
+            verified = true;
         }
 
         let status = self.status_signal.lock().await.clone();
 
         if let Some(pb) = &self.pb {
-            pb.finish_with_message("Downloaded");
+            if verified {
+                pb.finish_with_message("Verified");
+            } else {
+                pb.finish_with_message("Downloaded");
+            }
         }
 
         Ok((
@@ -367,6 +390,7 @@ impl DownloadTask {
                 total_size: content_length,
                 duration,
                 status,
+                verified,
             },
             self.pb,
         ))

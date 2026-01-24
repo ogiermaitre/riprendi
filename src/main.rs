@@ -46,6 +46,10 @@ struct Args {
     /// Hide progress bars.
     #[arg(long, default_value_t = false)]
     hide_progress: bool,
+
+    /// Verify known file formats (gz, bz2) after download.
+    #[arg(long, default_value_t = false)]
+    verify: bool,
 }
 
 #[tokio::main]
@@ -71,6 +75,7 @@ async fn main() -> anyhow::Result<()> {
         // Enable progress bars and summary for CLI usage
         .show_progress(!args.hide_progress)
         .show_summary(args.verbose)
+        .verify_formats(args.verify)
         .build()?;
 
     println!("Session initialized successfully.");
@@ -112,6 +117,7 @@ async fn main() -> anyhow::Result<()> {
 
     // Process results
     let mut success_count = 0;
+    let mut verified_count = 0;
     let mut fail_count = 0;
     let mut total_bytes = 0u64;
     let mut failed_urls = Vec::new();
@@ -128,6 +134,9 @@ async fn main() -> anyhow::Result<()> {
                     // Actually summary doesn't give "bytes_transferred", only "total_size".
                     // For now, let's just sum total_size of successful files for "Total Data"
                     total_bytes += size;
+                }
+                if summary.verified {
+                    verified_count += 1;
                 }
                 success_count += 1;
             }
@@ -150,6 +159,9 @@ async fn main() -> anyhow::Result<()> {
     println!("Duration:       {:.2?}", total_duration);
     println!("Success:        {}", success_count);
     println!("Failed:         {}", fail_count);
+    if args.verify {
+        println!("Verified:       {}", verified_count);
+    }
 
     let mb = total_bytes as f64 / 1024.0 / 1024.0;
     if mb > 1024.0 {
