@@ -1,0 +1,510 @@
+use anyhow::Context;
+use futures::stream::{self, StreamExt};
+use indicatif::ProgressBar;
+use reqwest::header::{ACCEPT_RANGES, CONTENT_LENGTH, RANGE};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+use tokio::sync::Semaphore;
+
+use crate::state::DownloadState;
+use crate::verifier::{LengthVerifier, Verifier};
+
+// --- Summary System ---
+/// Represents the final status of a download job.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DownloadStatus {
+    /// The file was successfully downloaded from scratch or resumed to completion.
+    Downloaded,
+    /// The file was resumed (distinction currently unused, often folded into Downloaded).
+    Resumed,
+    /// The file already existed and was complete, so it was skipped.
+    Skipped,
+}
+
+/// A summary report for a completed download task.
+/// Contains metadata about what was done, how long it took, and where it is.
+#[derive(Debug, Clone)]
+pub struct DownloadSummary {
+    /// The final absolute path of the downloaded file.
+    pub file_path: PathBuf,
+    /// The total size of the file in bytes, if known.
+    pub total_size: Option<u64>,
+    /// How long the download took (wall time).
+    pub duration: Duration,
+    /// The outcome of the operation.
+    pub status: DownloadStatus,
+}
+
+impl DownloadSummary {
+    /// Prints a human-readable summary of the download to stdout.
+    pub fn print(&self) {
+        let file_size_display = match self.total_size {
+            Some(len) => {
+                let mb = len as f64 / 1024.0 / 1024.0;
+                if mb > 1024.0 {
+                    format!("{:.2} GB", mb / 1024.0)
+                } else {
+                    format!("{:.2} MB", mb)
+                }
+            }
+            None => "Unknown".to_string(),
+        };
+
+        println!("\nDownload Summary:");
+        println!("-----------------");
+        println!("Status: {:?}", self.status);
+        println!(
+            "File:   {}",
+            self.file_path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+        );
+        println!("Size:   {}", file_size_display);
+        println!("Time:   {:.2?}", self.duration);
+        if let Some(len) = self.total_size {
+            if self.duration.as_secs_f64() > 0.0 && self.status != DownloadStatus::Skipped {
+                let speed_mbps = (len as f64 / 1024.0 / 1024.0) / self.duration.as_secs_f64();
+                println!("Speed:  {:.2} MiB/s", speed_mbps);
+            }
+        }
+        println!("-----------------");
+    }
+}
+
+// --- Job & Task Architecture ---
+
+/// Defines parameters for a single file download.
+#[derive(Clone)]
+pub struct DownloadJob {
+    /// The source URL.
+    pub url: String,
+    /// The optional destination path. If None, derived from URL filename.
+    pub output_path: Option<PathBuf>,
+    /// A list of verifiers to run after download completes.
+    pub verifiers: Vec<Arc<dyn Verifier>>,
+}
+
+impl std::fmt::Debug for DownloadJob {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DownloadJob")
+            .field("url", &self.url)
+            .field("output_path", &self.output_path)
+            .field("verifiers", &format!("{} verifiers", self.verifiers.len()))
+            .finish()
+    }
+}
+
+/// A builder for constructing `DownloadJob`s cleanly.
+pub struct DownloadJobBuilder {
+    url: String,
+    output_path: Option<PathBuf>,
+    verifiers: Vec<Arc<dyn Verifier>>,
+}
+
+impl DownloadJobBuilder {
+    /// Start building a job for the given URL.
+    pub fn new(url: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            output_path: None,
+            verifiers: Vec::new(),
+        }
+    }
+
+    /// Set an explicit output path.
+    pub fn output_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.output_path = Some(path.into());
+        self
+    }
+
+    /// add a verifier to the chain (e.g. SHA256, Gzip check).
+    pub fn add_verifier(mut self, verifier: Arc<dyn Verifier>) -> Self {
+        self.verifiers.push(verifier);
+        self
+    }
+
+    /// Consume the builder and return the `DownloadJob`.
+    pub fn build(self) -> DownloadJob {
+        DownloadJob {
+            url: self.url,
+            output_path: self.output_path,
+            verifiers: self.verifiers,
+        }
+    }
+}
+
+/// Represents the active execution context of a download.
+/// Holds references to shared resources (semaphore, client) and specific job details.
+pub struct DownloadTask {
+    pub job: DownloadJob,
+    pub client: reqwest::Client,
+    pub global_semaphore: Arc<Semaphore>,
+    pub concurrency_limit: usize,
+    pub chunk_size: u64,
+    pub pb: Option<ProgressBar>,
+    pub status_signal: Arc<tokio::sync::Mutex<DownloadStatus>>,
+    pub save_state_interval: Duration,
+}
+
+impl DownloadTask {
+    pub fn new(
+        job: DownloadJob,
+        client: reqwest::Client,
+        global_semaphore: Arc<Semaphore>,
+        concurrency_limit: usize,
+        chunk_size: u64,
+        pb: Option<ProgressBar>,
+        save_state_interval: Duration,
+    ) -> Self {
+        Self {
+            job,
+            client,
+            global_semaphore,
+            concurrency_limit,
+            chunk_size,
+            pb,
+            status_signal: Arc::new(tokio::sync::Mutex::new(DownloadStatus::Downloaded)),
+            save_state_interval,
+        }
+    }
+
+    /// Executes the download task.
+    /// handles HEAD requests, file pre-allocation, state loading, and choosing between single/segmented strategies.
+    pub async fn run(self) -> anyhow::Result<(DownloadSummary, Option<ProgressBar>)> {
+        let start_time = std::time::Instant::now();
+        let url = self.job.url.clone();
+
+        // 1. Head Request to get info
+        // We need content-length to know if we can do segmented download
+        let head_resp = self
+            .client
+            .head(&url)
+            .send()
+            .await
+            .context("Failed HEAD request")?;
+        let content_length = head_resp
+            .headers()
+            .get(CONTENT_LENGTH)
+            .and_then(|val| val.to_str().ok())
+            .and_then(|val| val.parse::<u64>().ok());
+
+        let accept_ranges = head_resp
+            .headers()
+            .get(ACCEPT_RANGES)
+            .map(|val| val == "bytes")
+            .unwrap_or(false);
+
+        // 2. Determine Output Path
+        let output_path = self.job.output_path.clone().unwrap_or_else(|| {
+            let file_name = url.split('/').last().unwrap_or("downloaded_file");
+            if file_name.is_empty() {
+                PathBuf::from("index.html")
+            } else {
+                PathBuf::from(file_name)
+            }
+        });
+
+        // 3. Prepare File
+        // Use OpenOptions to avoid truncating existing files for resume support
+        let mut file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create(true) // Create if not exists
+            .open(&output_path)
+            .await
+            .context("Failed to open file")?;
+
+        let current_file_size = file.metadata().await?.len();
+
+        if let Some(pb) = &self.pb {
+            if let Some(len) = content_length {
+                pb.set_length(len);
+            }
+        }
+
+        // 4. Download Strategy Selection
+        match content_length {
+            Some(len) if accept_ranges && len > self.chunk_size => {
+                // STRATEGY: Segmented Download (Multi-thread, Resumable)
+                let state_path = output_path.with_extension(format!(
+                    "{}{}",
+                    output_path
+                        .extension()
+                        .map(|e| e.to_string_lossy())
+                        .unwrap_or_default(),
+                    ".reprise"
+                ));
+
+                if state_path.exists() {
+                    // CASE A: State Exists -> Resume
+                    // We trust the state file implicitly for what is done.
+                    let state = DownloadState::load_from_file(&state_path)
+                        .await?
+                        .unwrap_or_else(|| DownloadState::new(len, self.chunk_size));
+
+                    // Ensure pre-allocation size is correct (in case of corruption or previous crash before full prealloc?)
+                    if current_file_size < len {
+                        file.set_len(len)
+                            .await
+                            .context("Failed to set file length")?;
+                    }
+
+                    let state = Arc::new(tokio::sync::Mutex::new(state));
+                    self.download_segmented(&output_path, len, state, &state_path)
+                        .await?;
+                } else {
+                    // CASE B: No State -> Fresh Start (or implicit complete check)
+                    if current_file_size == len {
+                        // Assume finished.
+                        if let Some(pb) = &self.pb {
+                            pb.finish_with_message("Already downloaded");
+                        }
+
+                        return Ok((
+                            DownloadSummary {
+                                file_path: output_path,
+                                total_size: Some(len),
+                                duration: start_time.elapsed(),
+                                status: DownloadStatus::Skipped,
+                            },
+                            self.pb,
+                        ));
+                    }
+
+                    // If file exists but size mismatch or partial -> Start Fresh
+                    if current_file_size > 0 {
+                        file.set_len(0).await?;
+                        file.rewind().await?;
+                    }
+
+                    // 1. Create & Save Initial State
+                    let mut state = DownloadState::new(len, self.chunk_size);
+                    state.save_to_file(&state_path).await?;
+
+                    // 2. Preallocate
+                    file.set_len(len)
+                        .await
+                        .context("Failed to set file length")?;
+
+                    // 3. Run
+                    let state = Arc::new(tokio::sync::Mutex::new(state));
+                    self.download_segmented(&output_path, len, state, &state_path)
+                        .await?;
+                }
+
+                // Cleanup state file on success
+                if state_path.exists() {
+                    tokio::fs::remove_file(state_path).await?;
+                }
+            }
+            _ => {
+                // FALLBACK / SMALL FILES
+                // Single stream download. No fancy resume logic here (simple restart).
+
+                // Check if already done
+                if let Some(len) = content_length {
+                    if current_file_size == len {
+                        if let Some(pb) = &self.pb {
+                            pb.finish_with_message("Already downloaded");
+                        }
+
+                        return Ok((
+                            DownloadSummary {
+                                file_path: output_path,
+                                total_size: Some(len),
+                                duration: start_time.elapsed(),
+                                status: DownloadStatus::Skipped,
+                            },
+                            self.pb,
+                        ));
+                    }
+                }
+
+                // If not accept_ranges, we MUST restart.
+                // Or if we decided not to resume small files.
+                // We restart.
+                if current_file_size > 0 {
+                    // Warning: Overwriting
+                    file.set_len(0).await?;
+                    file.rewind().await?;
+                }
+                self.download_single(&output_path).await?;
+            }
+        }
+
+        // 5. Verification
+        let duration = start_time.elapsed();
+
+        // Standard Check: LengthVerifier (Mandatory if content_length known)
+        if let Some(expected_len) = content_length {
+            let verifier = LengthVerifier::new(expected_len);
+            if !verifier.verify(&output_path).await? {
+                anyhow::bail!(
+                    "Length verification failed. Expected {} bytes.",
+                    expected_len
+                );
+            }
+        }
+
+        // Custom Checks (Gzip, etc.)
+        for verifier in &self.job.verifiers {
+            if !verifier.verify(&output_path).await? {
+                anyhow::bail!("Custom verification failed.");
+            }
+        }
+
+        let status = self.status_signal.lock().await.clone();
+
+        if let Some(pb) = &self.pb {
+            pb.finish_with_message("Downloaded");
+        }
+
+        Ok((
+            DownloadSummary {
+                file_path: output_path,
+                total_size: content_length,
+                duration,
+                status,
+            },
+            self.pb,
+        ))
+    }
+
+    /// Performs a simple single-threaded download for non-resumable or small files.
+    async fn download_single(&self, path: &Path) -> anyhow::Result<()> {
+        // Acquire 1 permit for the whole download
+        let _permit = self.global_semaphore.acquire().await?;
+
+        let mut response = self.client.get(&self.job.url).send().await?;
+        let mut file = tokio::fs::File::create(path).await?;
+
+        while let Some(chunk) = response.chunk().await? {
+            let len = chunk.len() as u64;
+            file.write_all(&chunk).await?;
+            if let Some(pb) = &self.pb {
+                pb.inc(len);
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Orchestrates segmented parallel downloads.
+    /// Uses bounded concurrency to prevent spawning too many tasks.
+    async fn download_segmented(
+        &self,
+        path: &Path,
+        total_len: u64,
+        state: Arc<tokio::sync::Mutex<DownloadState>>,
+        state_path: &Path,
+    ) -> anyhow::Result<()> {
+        let chunk_size = self.chunk_size;
+        let chunks_count = (total_len + chunk_size - 1) / chunk_size;
+
+        // We snapshot the completed chunks to avoid locking inside the loop setup
+        let completed_snapshot = {
+            let s = state.lock().await;
+            // Basic validation
+            if s.chunks_completed.len() != chunks_count as usize {
+                // warning or resize?
+                // For now, let's assume valid from load.
+            }
+            s.chunks_completed.clone()
+        };
+
+        let save_interval = self.save_state_interval;
+
+        // Bounded concurrency to prevent "Spawn Bomb" on large files/small chunks
+        // This limits the number of tasks spawned and waiting on the semaphore.
+        // We multiply by 2 to ensure we always have pending tasks ready to grab a permit (pipeline saturation).
+        let max_concurrent_tasks = std::cmp::max(self.concurrency_limit * 2, 32);
+
+        let tasks = stream::iter(0..chunks_count).map(|i| {
+            let start = i * chunk_size;
+            let end = std::cmp::min(start + chunk_size - 1, total_len - 1);
+
+            let is_completed = if (i as usize) < completed_snapshot.len() {
+                completed_snapshot[i as usize]
+            } else {
+                false
+            };
+
+            // Clone for closure
+            let client = self.client.clone();
+            let url = self.job.url.clone();
+            let semaphore = self.global_semaphore.clone();
+            let path_clone = path.to_path_buf();
+            let pb_clone = self.pb.clone();
+            let state_clone = state.clone();
+            let state_path_clone = state_path.to_path_buf();
+
+            tokio::spawn(async move {
+                if is_completed {
+                    if let Some(pb) = &pb_clone {
+                        pb.inc(end - start + 1);
+                    }
+                    return Ok::<(), anyhow::Error>(());
+                }
+
+                // Limit concurrent connections using the global semaphore
+                let _permit = semaphore.acquire().await.expect("Semaphore closed");
+
+                let range_header = format!("bytes={}-{}", start, end);
+                let resp = client
+                    .get(&url)
+                    .header(RANGE, range_header)
+                    .send()
+                    .await
+                    .context("Failed to download chunk")?;
+
+                if !resp.status().is_success() {
+                    anyhow::bail!("Chunk download failed with status {}", resp.status());
+                }
+
+                // Open file for each chunk (thread-safe os-level sharing) (potentially expensive but safe)
+                let mut file = tokio::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&path_clone)
+                    .await
+                    .context("Failed to open file for chunk")?;
+
+                file.seek(std::io::SeekFrom::Start(start)).await?;
+
+                let mut stream = resp.bytes_stream();
+                while let Some(item) = stream.next().await {
+                    let chunk_data = item?;
+                    let len = chunk_data.len() as u64;
+                    file.write_all(&chunk_data).await?;
+                    if let Some(pb) = &pb_clone {
+                        pb.inc(len);
+                    }
+                }
+
+                // Update State atomically-ish
+                {
+                    let mut s = state_clone.lock().await;
+                    if (i as usize) < s.chunks_completed.len() {
+                        s.chunks_completed[i as usize] = true;
+
+                        if s.last_saved.elapsed() >= save_interval {
+                            s.save_to_file(&state_path_clone).await?;
+                        }
+                    }
+                }
+
+                Ok(())
+            })
+        });
+
+        // Buffer unordered limits the number of concurrent futures being polled
+        let mut stream = tasks.buffer_unordered(max_concurrent_tasks);
+
+        while let Some(result) = stream.next().await {
+            result??;
+        }
+
+        Ok(())
+    }
+}

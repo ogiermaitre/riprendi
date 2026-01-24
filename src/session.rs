@@ -1,0 +1,210 @@
+use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::Semaphore;
+
+use crate::task::{DownloadJob, DownloadSummary, DownloadTask};
+
+/// The central manager for download operations.
+/// Holds shared resources (like the HTTP client and connection semaphore) and configuration
+/// that applies to all downloads initiated from it.
+pub struct Session {
+    /// Resuable HTTP client (internally manages connection pooling).
+    pub client: reqwest::Client,
+    /// Global semaphore to limit concurrent TCP connections across all tasks.
+    pub global_semaphore: Arc<Semaphore>,
+    /// How often to save the state file during download (currently unused in logic, but good for future).
+    pub save_state_interval: Duration,
+
+    /// Default chunk size for segmented downloads.
+    pub chunk_size: u64,
+    /// Whether to display a progress bar.
+    pub show_progress: bool,
+    /// Whether to print a summary to stdout after completion.
+    pub show_summary: bool,
+    /// Multi-progress bar manager for handling multiple concurrent progress bars.
+    pub multi_progress: Option<MultiProgress>,
+    /// The maximum number of concurrent connections allowed globally.
+    pub global_max_connections: usize,
+}
+
+/// Builder for customization of a `Session`.
+pub struct SessionBuilder {
+    user_agent: String,
+    global_max_connections: usize,
+    chunk_size: u64,
+    save_state_interval: Duration,
+    follow_redirects: bool,
+    show_progress: bool,
+    show_summary: bool,
+}
+
+impl Default for SessionBuilder {
+    fn default() -> Self {
+        Self {
+            user_agent: "reprise/0.1.0".to_string(),
+            global_max_connections: 10,
+            chunk_size: 1024 * 1024 * 5, // 5MB default
+            save_state_interval: Duration::from_secs(60),
+            follow_redirects: true,
+            show_progress: false,
+            show_summary: false,
+        }
+    }
+}
+
+impl SessionBuilder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set the User-Agent header string.
+    pub fn user_agent(mut self, ua: impl Into<String>) -> Self {
+        self.user_agent = ua.into();
+        self
+    }
+
+    /// Set the maximum number of concurrent connections allowed globally for this session.
+    pub fn global_max_connections(mut self, max: usize) -> Self {
+        self.global_max_connections = max;
+        self
+    }
+
+    /// Set the chunk size for segmented downloads.
+    pub fn chunk_size(mut self, size: u64) -> Self {
+        self.chunk_size = size;
+        self
+    }
+
+    /// Set the interval for saving resumption state (currently placeholder).
+    pub fn save_state_interval(mut self, interval: Duration) -> Self {
+        self.save_state_interval = interval;
+        self
+    }
+
+    /// Whether to follow HTTP redirects.
+    pub fn follow_redirects(mut self, follow: bool) -> Self {
+        self.follow_redirects = follow;
+        self
+    }
+
+    /// Enable visual progress bars suitable for CLI usage.
+    pub fn show_progress(mut self, show: bool) -> Self {
+        self.show_progress = show;
+        self
+    }
+
+    /// Enable printing success summaries to stdout.
+    pub fn show_summary(mut self, show: bool) -> Self {
+        self.show_summary = show;
+        self
+    }
+
+    /// Finalize the builder and create the `Session`.
+    pub fn build(self) -> anyhow::Result<Session> {
+        let policy = if self.follow_redirects {
+            reqwest::redirect::Policy::default()
+        } else {
+            reqwest::redirect::Policy::none()
+        };
+
+        let client = reqwest::Client::builder()
+            .user_agent(self.user_agent)
+            .redirect(policy)
+            .build()?;
+
+        Ok(Session {
+            client,
+            global_semaphore: Arc::new(Semaphore::new(self.global_max_connections)),
+            global_max_connections: self.global_max_connections,
+            save_state_interval: self.save_state_interval,
+
+            chunk_size: self.chunk_size,
+            show_progress: self.show_progress,
+            show_summary: self.show_summary,
+            multi_progress: if self.show_progress {
+                Some(MultiProgress::new())
+            } else {
+                None
+            },
+        })
+    }
+}
+
+impl Session {
+    /// Executes a fully configured `DownloadJob`.
+    /// This is the most flexible way to start a download.
+    pub async fn execute(
+        &self,
+        job: DownloadJob,
+    ) -> anyhow::Result<(DownloadSummary, Option<ProgressBar>)> {
+        let pb = if self.show_progress {
+            let pb = ProgressBar::new(0); // Will set length later
+            pb.set_style(ProgressStyle::default_bar()
+                .template("{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {bytes}/{total_bytes} ({bytes_per_sec}, {eta}) {msg}")?
+                .progress_chars("#>-"));
+
+            if let Some(mp) = &self.multi_progress {
+                Some(mp.add(pb))
+            } else {
+                Some(pb)
+            }
+        } else {
+            None
+        };
+
+        let task = DownloadTask::new(
+            job,
+            self.client.clone(),
+            self.global_semaphore.clone(),
+            self.global_max_connections,
+            self.chunk_size,
+            pb,
+            self.save_state_interval,
+        );
+        let (summary, pb) = task.run().await?;
+
+        if self.show_summary {
+            if let Some(mp) = &self.multi_progress {
+                mp.suspend(|| summary.print());
+            } else {
+                summary.print();
+            }
+        }
+
+        Ok((summary, pb))
+    }
+
+    /// Executes multiple jobs concurrently, respecting the global connection limit.
+    pub async fn execute_all(
+        &self,
+        jobs: Vec<DownloadJob>,
+    ) -> Vec<anyhow::Result<(DownloadSummary, Option<ProgressBar>)>> {
+        let tasks = jobs.into_iter().map(|job| self.execute(job));
+        futures::future::join_all(tasks).await
+    }
+
+    /// Helper to download a single URL to an optional path (convenience wrapper).
+    pub async fn download(
+        &self,
+        url: String,
+        output_path: Option<PathBuf>,
+    ) -> anyhow::Result<(DownloadSummary, Option<ProgressBar>)> {
+        let job = DownloadJob {
+            url,
+            output_path,
+            verifiers: Vec::new(),
+        };
+        self.execute(job).await
+    }
+
+    /// Helper to download multiple URL/Path pairs.
+    pub async fn download_all(
+        &self,
+        jobs: Vec<(String, Option<PathBuf>)>,
+    ) -> Vec<anyhow::Result<(DownloadSummary, Option<ProgressBar>)>> {
+        let tasks = jobs.into_iter().map(|(url, path)| self.download(url, path));
+        futures::future::join_all(tasks).await
+    }
+}
