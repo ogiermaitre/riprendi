@@ -1,7 +1,9 @@
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
-use std::path::PathBuf;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::io::AsyncWriteExt;
 use tokio::sync::Semaphore;
 
 use crate::task::{DownloadJob, DownloadStatus, DownloadSummary, DownloadTask};
@@ -334,5 +336,28 @@ impl Session {
     ) -> Vec<anyhow::Result<(DownloadSummary, Option<ProgressBar>)>> {
         let tasks = jobs.into_iter().map(|(url, path)| self.download(url, path));
         futures::future::join_all(tasks).await
+    }
+}
+
+/// A log of a download session, containing summaries of all jobs.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionLog {
+    /// The list of job summaries.
+    pub jobs: Vec<DownloadSummary>,
+}
+
+impl SessionLog {
+    /// Creates a new `SessionLog` from a list of summaries.
+    pub fn new(jobs: Vec<DownloadSummary>) -> Self {
+        Self { jobs }
+    }
+
+    /// Saves the session log to a JSON file at the specified path.
+    pub async fn save_to_file(&self, path: impl AsRef<Path>) -> anyhow::Result<()> {
+        let json = serde_json::to_string_pretty(self)?;
+        let mut file = tokio::fs::File::create(path).await?;
+        file.write_all(json.as_bytes()).await?;
+        file.flush().await?;
+        Ok(())
     }
 }

@@ -1,15 +1,10 @@
 use async_compression::tokio::write::BzEncoder;
 use reprise::{Bz2Verifier, DownloadJobBuilder, DownloadSummary, SessionBuilder};
-use serde::Serialize;
+// use serde::Serialize;
 use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
-
-#[derive(Serialize)]
-struct SessionLog {
-    jobs: Vec<DownloadSummary>,
-}
 
 async fn compress_bz2(data: &[u8]) -> Vec<u8> {
     let mut encoder = BzEncoder::new(Vec::new());
@@ -156,16 +151,33 @@ async fn test_multiple_jobs_custom_output_bz2_json_log_with_failure() {
         "Should have 2 successful downloads"
     );
 
+    assert_eq!(
+        successful_jobs.len(),
+        2,
+        "Should have 2 successful downloads"
+    );
+
     // Assert retries are 0 for the successful ones in this test (no transient failure simulated here)
     for s in successful_jobs {
         assert_eq!(s.retries, 0);
     }
 
-    let session_log = SessionLog { jobs: summaries };
+    let session_log = reprise::SessionLog::new(summaries);
 
-    // 6. Output JSON
-    let json_output = serde_json::to_string_pretty(&session_log).unwrap();
-    println!("Session Log JSON:\n{}", json_output);
+    // 6. Output JSON to file and verify
+    let log_path = output_dir.join("session_log.json");
+    session_log
+        .save_to_file(&log_path)
+        .await
+        .expect("Failed to save log file");
+
+    assert!(log_path.exists());
+    let saved_content = tokio::fs::read_to_string(&log_path).await.unwrap();
+    println!("Saved Session Log JSON:\n{}", saved_content);
+
+    // Verify it parses back
+    let _parsed: reprise::SessionLog =
+        serde_json::from_str(&saved_content).expect("Failed to parse saved log");
 
     // Cleanup
     tokio::fs::remove_dir_all(&output_dir).await.unwrap();

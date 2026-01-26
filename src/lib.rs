@@ -37,7 +37,7 @@ mod task;
 mod verifier;
 
 // Re-exports for convenience
-pub use session::{Session, SessionBuilder};
+pub use session::{Session, SessionBuilder, SessionLog};
 pub use state::DownloadState;
 // DownloadTask is internal engine, not for public use.
 pub use task::{DownloadJob, DownloadJobBuilder, DownloadStatus, DownloadSummary};

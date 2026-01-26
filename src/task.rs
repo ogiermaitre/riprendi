@@ -11,11 +11,11 @@ use tokio::sync::Semaphore;
 use crate::state::DownloadState;
 use crate::verifier::{LengthVerifier, Verifier};
 
-use serde::{Serialize, Serializer};
+use serde::{Deserialize, Serialize, Serializer};
 
 // --- Summary System ---
 /// Represents the final status of a download job.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum DownloadStatus {
     /// The file was successfully downloaded from scratch or resumed to completion.
     Downloaded,
@@ -29,7 +29,7 @@ pub enum DownloadStatus {
 
 /// A summary report for a completed download task.
 /// Contains metadata about what was done, how long it took, and where it is.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DownloadSummary {
     /// The final absolute path of the downloaded file.
     pub file_path: PathBuf,
@@ -37,7 +37,11 @@ pub struct DownloadSummary {
     #[serde(rename = "size")]
     pub total_size: Option<u64>,
     /// How long the download took (wall time).
-    #[serde(serialize_with = "serialize_duration_as_ms", rename = "duration_ms")]
+    #[serde(
+        serialize_with = "serialize_duration_as_ms",
+        rename = "duration_ms",
+        deserialize_with = "deserialize_duration_from_ms"
+    )]
     pub duration: Duration,
     /// The outcome of the operation.
     pub status: DownloadStatus,
@@ -55,6 +59,14 @@ where
     S: Serializer,
 {
     serializer.serialize_u128(duration.as_millis())
+}
+
+fn deserialize_duration_from_ms<'de, D>(deserializer: D) -> Result<Duration, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let ms = u64::deserialize(deserializer)?;
+    Ok(Duration::from_millis(ms))
 }
 
 impl DownloadSummary {
