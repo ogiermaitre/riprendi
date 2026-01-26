@@ -196,3 +196,57 @@ async fn test_multiple_wikimedia_downloads() {
         assert!(metadata.len() > 0, "File should not be empty");
     }
 }
+
+#[tokio::test]
+async fn test_download_with_output_dir() {
+    // 1. Setup Mock Server
+    let mock_server = MockServer::start().await;
+    let file_name = "autonamed_file.txt";
+    let file_path = format!("/{}", file_name);
+    let full_content = "content content content";
+
+    Mock::given(method("HEAD"))
+        .and(path(&file_path))
+        .respond_with(ResponseTemplate::new(200).insert_header("Content-Length", "23"))
+        .mount(&mock_server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path(&file_path))
+        .respond_with(ResponseTemplate::new(200).set_body_string(full_content))
+        .mount(&mock_server)
+        .await;
+
+    // 2. Setup Session
+    let session = SessionBuilder::new()
+        .build()
+        .expect("Failed to build session");
+
+    // 3. Test output_dir logic
+    let temp_dir = std::env::temp_dir().join("reprise_output_dir_test");
+    tokio::fs::create_dir_all(&temp_dir).await.unwrap();
+
+    let url = format!("{}{}", mock_server.uri(), file_path);
+
+    // Build job with output_dir
+    let job = DownloadJobBuilder::new(&url)
+        .output_dir(temp_dir.clone())
+        .build();
+
+    // The job should now have output_path populated with temp_dir/autonamed_file.txt
+    let expected_path = temp_dir.join(file_name);
+    assert_eq!(job.output_path, Some(expected_path.clone()));
+
+    // Execute
+    let (summary, _) = session.execute(job).await.expect("Download failed");
+
+    assert_eq!(summary.status, reprise::DownloadStatus::Downloaded);
+    assert_eq!(summary.file_path, expected_path);
+    assert!(expected_path.exists());
+
+    let saved_content = tokio::fs::read_to_string(&expected_path).await.unwrap();
+    assert_eq!(saved_content, full_content);
+
+    // Cleanup
+    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+}

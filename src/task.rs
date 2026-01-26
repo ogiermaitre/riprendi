@@ -134,6 +134,7 @@ impl std::fmt::Debug for DownloadJob {
 pub struct DownloadJobBuilder {
     url: String,
     output_path: Option<PathBuf>,
+    output_dir: Option<PathBuf>,
     verifiers: Vec<Arc<dyn Verifier>>,
 }
 
@@ -143,6 +144,7 @@ impl DownloadJobBuilder {
         Self {
             url: url.into(),
             output_path: None,
+            output_dir: None,
             verifiers: Vec::new(),
         }
     }
@@ -150,6 +152,15 @@ impl DownloadJobBuilder {
     /// Set an explicit output path.
     pub fn output_path(mut self, path: impl Into<PathBuf>) -> Self {
         self.output_path = Some(path.into());
+        self
+    }
+
+    /// Set an explicit output directory.
+    ///
+    /// The filename will be automatically derived from the URL and appended to this directory.
+    /// If `output_path` is also set, this value is ignored (and a warning is printed).
+    pub fn output_dir(mut self, path: impl Into<PathBuf>) -> Self {
+        self.output_dir = Some(path.into());
         self
     }
 
@@ -163,9 +174,29 @@ impl DownloadJobBuilder {
 
     /// Consume the builder and return the `DownloadJob`.
     pub fn build(self) -> DownloadJob {
+        let final_path = if let Some(path) = self.output_path {
+            if self.output_dir.is_some() {
+                eprintln!(
+                    "Warning: Both `output_path` and `output_dir` are set for URL '{}'. Using `output_path` and ignoring `output_dir`.",
+                    self.url
+                );
+            }
+            Some(path)
+        } else if let Some(dir) = self.output_dir {
+            let file_name = self.url.split('/').last().unwrap_or("downloaded_file");
+            let file_name = if file_name.is_empty() {
+                "index.html"
+            } else {
+                file_name
+            };
+            Some(dir.join(file_name))
+        } else {
+            None
+        };
+
         DownloadJob {
             url: self.url,
-            output_path: self.output_path,
+            output_path: final_path,
             verifiers: self.verifiers,
         }
     }
