@@ -11,9 +11,11 @@ use tokio::sync::Semaphore;
 use crate::state::DownloadState;
 use crate::verifier::{LengthVerifier, Verifier};
 
+use serde::{Serialize, Serializer};
+
 // --- Summary System ---
 /// Represents the final status of a download job.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub enum DownloadStatus {
     /// The file was successfully downloaded from scratch or resumed to completion.
     Downloaded,
@@ -21,22 +23,38 @@ pub enum DownloadStatus {
     Resumed,
     /// The file already existed and was complete, so it was skipped.
     Skipped,
+    /// The download failed after all retries.
+    Failed,
 }
 
 /// A summary report for a completed download task.
 /// Contains metadata about what was done, how long it took, and where it is.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct DownloadSummary {
     /// The final absolute path of the downloaded file.
     pub file_path: PathBuf,
     /// The total size of the file in bytes, if known.
+    #[serde(rename = "size")]
     pub total_size: Option<u64>,
     /// How long the download took (wall time).
+    #[serde(serialize_with = "serialize_duration_as_ms", rename = "duration_ms")]
     pub duration: Duration,
     /// The outcome of the operation.
     pub status: DownloadStatus,
     /// Whether verification was performed and passed.
     pub verified: bool,
+    /// Number of retries attempted.
+    pub retries: u32,
+    /// Error message if failed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+fn serialize_duration_as_ms<S>(duration: &Duration, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    serializer.serialize_u128(duration.as_millis())
 }
 
 impl DownloadSummary {
@@ -279,43 +297,35 @@ impl DownloadTask {
                         .await?;
                 } else {
                     // CASE B: No State -> Fresh Start (or implicit complete check)
-                    if current_file_size == len {
-                        // Assume finished.
+                    let already_downloaded = current_file_size == len;
+
+                    if already_downloaded {
+                        // Proceed to verification, marking status as Skipped
+                        *self.status_signal.lock().await = DownloadStatus::Skipped;
                         if let Some(pb) = &self.pb {
-                            pb.finish_with_message("Already downloaded");
+                            pb.finish_with_message("Already downloaded (Verifying...)");
+                        }
+                    } else {
+                        // If file exists but size mismatch or partial -> Start Fresh
+                        if current_file_size > 0 {
+                            file.set_len(0).await?;
+                            file.rewind().await?;
                         }
 
-                        return Ok((
-                            DownloadSummary {
-                                file_path: output_path,
-                                total_size: Some(len),
-                                duration: start_time.elapsed(),
-                                status: DownloadStatus::Skipped,
-                                verified: false,
-                            },
-                            self.pb,
-                        ));
+                        // 1. Create & Save Initial State
+                        let mut state = DownloadState::new(len, self.chunk_size);
+                        state.save_to_file(&state_path).await?;
+
+                        // 2. Preallocate
+                        file.set_len(len)
+                            .await
+                            .context("Failed to set file length")?;
+
+                        // 3. Run
+                        let state = Arc::new(tokio::sync::Mutex::new(state));
+                        self.download_segmented(&output_path, len, state, &state_path)
+                            .await?;
                     }
-
-                    // If file exists but size mismatch or partial -> Start Fresh
-                    if current_file_size > 0 {
-                        file.set_len(0).await?;
-                        file.rewind().await?;
-                    }
-
-                    // 1. Create & Save Initial State
-                    let mut state = DownloadState::new(len, self.chunk_size);
-                    state.save_to_file(&state_path).await?;
-
-                    // 2. Preallocate
-                    file.set_len(len)
-                        .await
-                        .context("Failed to set file length")?;
-
-                    // 3. Run
-                    let state = Arc::new(tokio::sync::Mutex::new(state));
-                    self.download_segmented(&output_path, len, state, &state_path)
-                        .await?;
                 }
 
                 // Cleanup state file on success
@@ -327,35 +337,30 @@ impl DownloadTask {
                 // FALLBACK / SMALL FILES
                 // Single stream download. No fancy resume logic here (simple restart).
 
+                let mut already_downloaded = false;
                 // Check if already done
                 if let Some(len) = content_length {
                     if current_file_size == len {
-                        if let Some(pb) = &self.pb {
-                            pb.finish_with_message("Already downloaded");
-                        }
-
-                        return Ok((
-                            DownloadSummary {
-                                file_path: output_path,
-                                total_size: Some(len),
-                                duration: start_time.elapsed(),
-                                status: DownloadStatus::Skipped,
-                                verified: false,
-                            },
-                            self.pb,
-                        ));
+                        already_downloaded = true;
                     }
                 }
 
-                // If not accept_ranges, we MUST restart.
-                // Or if we decided not to resume small files.
-                // We restart.
-                if current_file_size > 0 {
-                    // Warning: Overwriting
-                    file.set_len(0).await?;
-                    file.rewind().await?;
+                if already_downloaded {
+                    *self.status_signal.lock().await = DownloadStatus::Skipped;
+                    if let Some(pb) = &self.pb {
+                        pb.finish_with_message("Already downloaded (Verifying...)");
+                    }
+                } else {
+                    // If not accept_ranges, we MUST restart.
+                    // Or if we decided not to resume small files.
+                    // We restart.
+                    if current_file_size > 0 {
+                        // Warning: Overwriting
+                        file.set_len(0).await?;
+                        file.rewind().await?;
+                    }
+                    self.download_single(&output_path).await?;
                 }
-                self.download_single(&output_path).await?;
             }
         }
 
@@ -364,12 +369,17 @@ impl DownloadTask {
         let mut verified = false;
 
         // Standard Check: LengthVerifier (Mandatory if content_length known)
+        // Standard Check: LengthVerifier (Mandatory if content_length known)
         if let Some(expected_len) = content_length {
             let verifier = LengthVerifier::new(expected_len);
             if !verifier.verify(&output_path, None).await? {
+                let actual = tokio::fs::metadata(&output_path).await?.len();
+                // cleanup corrupted file
+                let _ = tokio::fs::remove_file(&output_path).await;
                 anyhow::bail!(
-                    "Length verification failed. Expected {} bytes.",
-                    expected_len
+                    "Length verification failed. Expected {} bytes, found {}.",
+                    expected_len,
+                    actual
                 );
             }
         }
@@ -382,6 +392,8 @@ impl DownloadTask {
 
             for verifier in &self.job.verifiers {
                 if !verifier.verify(&output_path, self.pb.as_ref()).await? {
+                    // cleanup corrupted file
+                    let _ = tokio::fs::remove_file(&output_path).await;
                     anyhow::bail!("Custom verification failed.");
                 }
             }
@@ -405,6 +417,8 @@ impl DownloadTask {
                 duration,
                 status,
                 verified,
+                retries: 0,
+                error: None,
             },
             self.pb,
         ))
@@ -426,6 +440,7 @@ impl DownloadTask {
             }
         }
 
+        file.flush().await?;
         Ok(())
     }
 

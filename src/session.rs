@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Semaphore;
 
-use crate::task::{DownloadJob, DownloadSummary, DownloadTask};
+use crate::task::{DownloadJob, DownloadStatus, DownloadSummary, DownloadTask};
 use crate::verifier::{Bz2Verifier, GzVerifier, Verifier};
 
 /// The central manager for download operations.
@@ -30,6 +30,8 @@ pub struct Session {
     pub(crate) global_max_connections: usize,
     /// Whether to automatically verify known formats (e.g. gzip) after download.
     pub(crate) verify_formats: bool,
+    /// Maximum number of retries per job.
+    pub(crate) retries: u32,
 }
 
 /// Builder for customization of a `Session`.
@@ -42,6 +44,7 @@ pub struct SessionBuilder {
     show_progress: bool,
     show_summary: bool,
     verify_formats: bool,
+    retries: u32,
 }
 
 impl Default for SessionBuilder {
@@ -55,6 +58,7 @@ impl Default for SessionBuilder {
             show_progress: false,
             show_summary: false,
             verify_formats: false,
+            retries: 2,
         }
     }
 }
@@ -67,6 +71,7 @@ impl SessionBuilder {
     /// - `chunk_size`: 5MB
     /// - `follow_redirects`: true
     /// - `show_progress`: false
+    /// - `retries`: 2
     pub fn new() -> Self {
         Self::default()
     }
@@ -121,6 +126,12 @@ impl SessionBuilder {
         self
     }
 
+    /// Set the maximum number of retries for failed downloads.
+    pub fn retries(mut self, retries: u32) -> Self {
+        self.retries = retries;
+        self
+    }
+
     /// Finalize the builder and create the `Session`.
     pub fn build(self) -> anyhow::Result<Session> {
         let policy = if self.follow_redirects {
@@ -149,6 +160,7 @@ impl SessionBuilder {
                 None
             },
             verify_formats: self.verify_formats,
+            retries: self.retries,
         })
     }
 }
@@ -194,26 +206,78 @@ impl Session {
             None
         };
 
-        let task = DownloadTask::new(
-            job,
-            self.client.clone(),
-            self.global_semaphore.clone(),
-            self.global_max_connections,
-            self.chunk_size,
-            pb,
-            self.save_state_interval,
-        );
-        let (summary, pb) = task.run().await?;
+        let mut attempts = 0;
+        let max_retries = self.retries;
 
-        if self.show_summary {
-            if let Some(mp) = &self.multi_progress {
-                mp.suspend(|| summary.print());
-            } else {
-                summary.print();
+        loop {
+            let task = DownloadTask::new(
+                job.clone(),
+                self.client.clone(),
+                self.global_semaphore.clone(),
+                self.global_max_connections,
+                self.chunk_size,
+                pb.clone(),
+                self.save_state_interval,
+            );
+
+            match task.run().await {
+                Ok((mut summary, pb_ret)) => {
+                    summary.retries = attempts;
+
+                    if self.show_summary {
+                        if let Some(mp) = &self.multi_progress {
+                            mp.suspend(|| summary.print());
+                        } else {
+                            summary.print();
+                        }
+                    }
+
+                    return Ok((summary, pb_ret));
+                }
+                Err(e) => {
+                    if attempts < max_retries {
+                        attempts += 1;
+                        // Reset progress bar message if it exists
+                        if let Some(p) = &pb {
+                            p.set_message(format!("Retry {}/{}...", attempts, max_retries));
+                        }
+                        continue;
+                    } else {
+                        // Max retries reached. Return Failed summary.
+                        // We need output_path. DownloadJob has it.
+                        let output_path = job.output_path.clone().unwrap_or_else(|| {
+                            let file_name = job.url.split('/').last().unwrap_or("downloaded_file");
+                            if file_name.is_empty() {
+                                PathBuf::from("index.html")
+                            } else {
+                                PathBuf::from(file_name)
+                            }
+                        });
+
+                        let fail_summary = DownloadSummary {
+                            file_path: output_path,
+                            total_size: None, // We might not know it if HEAD failed? Or we could try to pass it?
+                            duration: Duration::from_secs(0), // Crude approximation as we loop
+                            status: DownloadStatus::Failed,
+                            verified: false,
+                            retries: attempts,
+                            error: Some(e.to_string()),
+                        };
+
+                        if self.show_summary {
+                            if let Some(mp) = &self.multi_progress {
+                                mp.suspend(|| println!("Download Failed: {:?}", e));
+                            } else {
+                                println!("Download Failed: {:?}", e);
+                            }
+                        }
+
+                        // We return Ok instead of Err so the batch continues and logs the failures.
+                        return Ok((fail_summary, pb));
+                    }
+                }
             }
         }
-
-        Ok((summary, pb))
     }
 
     /// Executes multiple jobs concurrently, respecting the global connection limit.
