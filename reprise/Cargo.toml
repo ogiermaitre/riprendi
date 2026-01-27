@@ -1,0 +1,25 @@
+[package]
+name = "reprise"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+default = ["clap"]
+
+[dependencies]
+anyhow = "1.0.100"
+async-compression = { version = "0.4.37", features = ["tokio", "bzip2", "gzip"] }
+async-trait = "0.1.89"
+clap = { version = "4.5.54", features = ["derive"], optional = true }
+futures = "0.3.31"
+indicatif = "0.18.3"
+reqwest = { version = "0.13.1", features = ["stream", "gzip", "brotli"] }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.149"
+thiserror = "2.0.18"
+tokio = { version = "1.49.0", features = ["full"] }
+tracing = "0.1.44"
+tracing-subscriber = "0.3.22"
+
+[dev-dependencies]
+wiremock = "0.6.5"

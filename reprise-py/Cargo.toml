@@ -1,0 +1,14 @@
+[package]
+name = "reprise-py"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "_reprise"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = { version = "0.23", features = ["extension-module", "experimental-async"] }
+tokio = { version = "1", features = ["full"] }
+reprise_core = { path = "../reprise", package = "reprise", default-features = false }
+

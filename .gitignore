@@ -1,2 +1,5 @@
 /target/
 /tmp/
+*-darwin.so
+*.pyc
+.DS_Store

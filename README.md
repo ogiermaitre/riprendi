@@ -1,136 +1,67 @@
-# Reprise
+# Reprise Workspace
 
-**Reprise** is a high-performance, robust download utility and library for Rust, designed to handle large file downloads with extreme reliability. It prioritizes data integrity and correctness, featuring a smart resume mechanism and strict verification options.
+**Reprise** is a robust, segmented download utility built in Rust. This repository contains the source code for the core Rust library/CLI and its Python bindings.
 
-## Features
+## Project Structure
 
-- **Robust Resumption**: Never restart a large download again. Reprise tracks progress in a lightweight sidecar file (`.reprise`, see below) and automatically resumes from where it left off.
-- **Data Integrity**: Enforces strict `Content-Length` checks and offers optional content verification (e.g., Gzip stream validation) to ensure downloaded files are not corrupted.
-- **Parallel Segmented Downloading**: Splits large files into concurrently downloaded chunks to maximize throughput.
-- **Smart Rewind**: Safely rewinds a few bytes on resume to prevent data corruption at the interruption boundary.
+This project is organized as a Cargo Workspace:
 
-### The `.reprise` State File
-When a download starts, Reprise creates a sidecar file with the extension `.reprise` (e.g., `file.zip.reprise`). This JSON file contains the download state, including which chunks have been successfully downloaded. 
+- **`reprise/`**: The Core Rust library and CLI application.
+  - Contains the specialized download engine, session management, and verification logic.
+  - [See Documentation](reprise/README.md)
 
-If a download is interrupted, simply running the command again will detect this file and resume automatically. The `.reprise` file is automatically deleted upon successful completion and verification.
+- **`reprise-py/`**: Python bindings for Reprise.
+  - Exposes the Reprise engine to Python via `pyo3`.
+  - [See Documentation](reprise-py/README.md)
 
-## CLI Usage
+## Building the Project
 
-### Installation
+### Prerequisites
+- **Rust Toolchain**: Ensure you have a recent stable version of Rust installed (via `rustup`).
+- **Python**: (Optional) Required only if building the Python bindings.
 
-```bash
-cargo install --path .
-```
+### Building the Rust CLI (`reprise`)
 
-### Basic Usage
-
-**Download a single file:**
-```bash
-reprise https://example.com/huge-dataset.zip
-```
-
-**Rename output file:**
-```bash
-reprise https://example.com/legacy-name.zip --output new-dataset.zip
-```
-
-### Batch Downloading
-
-You can download multiple files in parallel (up to the global connection limit).
-
-**From arguments:**
-```bash
-reprise https://site.com/file1.zip https://site.com/file2.zip
-```
-
-**From an input file:**
-Create a file `urls.txt` with one URL per line:
-```
-https://site.com/part1.gz
-https://site.com/part2.gz
-```
-Then run:
-```bash
-reprise --input-file urls.txt
-```
-
-### Options & Flags
-
-| Flag | Description | Default |
-|------|-------------|---------|
-| `--output`, `-o` | Rename output file (single URL only). | Derived from URL |
-| `--input-file` | Path to a file containing a list of URLs. | None |
-| `--max-connections` | Global maximum number of concurrent TCP connections. | 10 |
-| `--chunk-size` | Size of download segments in bytes. | 5MB |
-| `--verify` | Enable content integrity verification (e.g., Gzip checks). | Disabled |
-| `--verbose`, `-v` | Show detailed summary for each download. | False |
-| `--hide-progress` | Hide progress bars (useful for logs). | False |
-
-### Verification Example
-To ensure that a downloaded Gzip file is valid (structurally intact) before marking it as "Success":
+To build the standalone command-line tool:
 
 ```bash
-reprise https://example.com/data.tar.gz --verify
-```
-If the file is corrupted on the server or during transit (in a way that checksums miss but structure reveals), Reprise will report an error.
+# Build release binary
+cargo build --release -p reprise
 
-## Library Usage
-
-Add Reprise to your `Cargo.toml`:
-
-```toml
-[dependencies]
-reprise = { path = "../reprise" } # Or version from crates.io
-tokio = { version = "1", features = ["full"] }
-anyhow = "1.0"
+# Run directly
+cargo run -p reprise -- --help
 ```
 
-### Basic Example
+The binary will be located at `target/release/reprise`.
 
-```rust
-use reprise::SessionBuilder;
+### Building the Python Bindings (`reprise-py`)
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    // 1. Configure the session (global settings)
-    let session = SessionBuilder::new()
-        .global_max_connections(4) // Limit total concurrency
-        .chunk_size(10 * 1024 * 1024) // 10MB chunks
-        .show_progress(true)
-        .build()?;
+The Python bindings use `maturin` as the build backend.
 
-    // 2. Start a download
-    let url = "https://example.com/file.zip".to_string();
-    let summary = session.download(url, None).await?;
+1.  **Install Maturin**:
+    ```bash
+    pip install maturin
+    # OR using uv
+    uv tool install maturin
+    ```
 
-    println!("Download completed: {:?}", summary.file_path);
-    Ok(())
-}
-```
-
-### Advanced: Custom Verification
-
-You can attach specific verifiers to a download job. For example, to enforce Gzip integrity checking programmatically:
-
-```rust
-use reprise::{SessionBuilder, DownloadJobBuilder, GzVerifier, Verifier};
-use std::sync::Arc;
-
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    let session = SessionBuilder::new().build()?;
-
-    let job = DownloadJobBuilder::new("https://example.com/archive.gz".to_string())
-        // Add Gzip verifier
-        .add_verifier(Arc::new(GzVerifier::new())) 
-        .build();
-
-    let (summary, _) = session.execute(job).await?;
+2.  **Build and Install**:
+    ```bash
+    # Install into current virtualenv
+    maturin develop
     
-    if summary.verified {
-        println!("File verified successfully!");
-    }
+    # Or build a wheel
+    maturin build --release
+    ```
 
-    Ok(())
-}
-```
+For more detailed Python instructions, refer to [reprise-py/README.md](reprise-py/README.md).
+
+## Development
+
+- **Run Tests**: `cargo test`
+- **Lint**: `cargo clippy`
+- **Format**: `cargo fmt`
+
+## License
+
+[MIT](LICENSE)
