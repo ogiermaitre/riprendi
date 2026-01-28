@@ -1,16 +1,16 @@
 name: Release
 
 on:
+  workflow_dispatch:  # Allows you to click "Run workflow" manually
   push:
     tags:
-      - 'v*'  # Trigger only when you push a tag like v0.1.0
+      - 'v*'          # Triggers on tags like v0.1.0, v0.1.0-beta.1
 
 permissions:
   contents: read
-  packages: write  # CRITICAL: Allows uploading to GitHub Packages
+  packages: write     # Required to publish to GitHub Packages
 
 jobs:
-  # 1. BUILD WHEELS (Linux, Mac, Windows)
   build:
     name: Build wheels on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
@@ -19,12 +19,12 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
-      
-      # This uses the official Maturin action to build the wheels
+
       - name: Build wheels
         uses: PyO3/maturin-action@v1
         with:
-          working-directory: reprise-py  # Point to your binding folder
+          # Important: Tells maturin to look inside the subdirectory
+          working-directory: reprise-py
           args: --release --out dist
           sccache: 'true'
           manylinux: auto
@@ -35,15 +35,13 @@ jobs:
           name: wheels-${{ matrix.os }}
           path: reprise-py/dist
 
-  # 2. PUBLISH TO GITHUB PACKAGES
   publish:
     name: Publish to GitHub Packages
     runs-on: ubuntu-latest
-    needs: [build]  # Wait for all builds to finish
+    needs: [build]
     steps:
       - uses: actions/checkout@v4
       
-      # Download all the wheels built in the previous step
       - uses: actions/download-artifact@v4
         with:
           pattern: wheels-*
@@ -53,7 +51,6 @@ jobs:
       - name: Publish to GitHub Packages
         uses: PyO3/maturin-action@v1
         env:
-          # These secrets are provided automatically by GitHub
           MATURIN_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
           MATURIN_USERNAME: ${{ github.actor }}
         with:
