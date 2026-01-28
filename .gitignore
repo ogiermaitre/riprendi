@@ -3,3 +3,4 @@
 *-darwin.so
 *.pyc
 .DS_Store
+/sandbox/
