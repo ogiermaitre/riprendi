@@ -11,4 +11,5 @@ crate-type = ["cdylib"]
 pyo3 = { version = "0.23", features = ["extension-module", "experimental-async"] }
 tokio = { version = "1", features = ["full"] }
 reprise_core = { path = "../reprise", package = "reprise", default-features = false }
+futures = "0.3.31"
 

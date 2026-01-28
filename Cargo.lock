@@ -1364,6 +1364,7 @@ dependencies = [
 name = "reprise-py"
 version = "0.1.0-beta.1"
 dependencies = [
+ "futures",
  "pyo3",
  "reprise",
  "tokio",

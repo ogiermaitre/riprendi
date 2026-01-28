@@ -1,4 +1,6 @@
+use futures::stream::StreamExt;
 use pyo3::prelude::*;
+use pyo3::IntoPyObjectExt;
 use reprise_core::SessionBuilder;
 use reprise_core::{DownloadStatus, DownloadSummary};
 use std::path::PathBuf;
@@ -59,6 +61,40 @@ impl From<DownloadSummary> for PyDownloadSummary {
             verified: s.verified,
             retries: s.retries,
             error: s.error,
+        }
+    }
+}
+
+fn create_fail_summary(error: String) -> PyDownloadSummary {
+    PyDownloadSummary {
+        file_path: "".to_string(),
+        total_size: None,
+        duration_ms: 0,
+        status: PyDownloadStatus::Failed,
+        verified: false,
+        retries: 0,
+        error: Some(error),
+    }
+}
+
+#[pyclass(name = "DownloadStream")]
+pub struct PyDownloadStream {
+    rx: Arc<tokio::sync::Mutex<tokio::sync::mpsc::Receiver<PyDownloadSummary>>>,
+}
+
+#[pymethods]
+impl PyDownloadStream {
+    fn __aiter__(slf: PyRef<Self>) -> PyRef<Self> {
+        slf
+    }
+
+    async fn next(&self) -> PyResult<PyObject> {
+        let mut rx = self.rx.lock().await;
+        match rx.recv().await {
+            Some(summary) => Python::with_gil(|py| Ok(summary.into_py_any(py)?)),
+            None => Err(PyErr::new::<pyo3::exceptions::PyStopAsyncIteration, _>(
+                "stream exhausted",
+            )),
         }
     }
 }
@@ -161,20 +197,49 @@ impl PySession {
             match res {
                 Ok((summary, _)) => py_summaries.push(PyDownloadSummary::from(summary)),
                 Err(e) => {
-                    let fail_summary = PyDownloadSummary {
-                        file_path: "".to_string(), // Unknown
-                        total_size: None,
-                        duration_ms: 0,
-                        status: PyDownloadStatus::Failed,
-                        verified: false,
-                        retries: 0,
-                        error: Some(e.to_string()),
-                    };
-                    py_summaries.push(fail_summary);
+                    py_summaries.push(create_fail_summary(e.to_string()));
                 }
             }
         }
         Ok(py_summaries)
+    }
+
+    async fn download_stream(
+        &self,
+        jobs: Vec<(String, Option<String>)>,
+    ) -> PyResult<PyDownloadStream> {
+        let session = self.inner.clone();
+        let mapped_jobs: Vec<(String, Option<PathBuf>)> = jobs
+            .into_iter()
+            .map(|(url, path)| (url, path.map(PathBuf::from)))
+            .collect();
+
+        let (tx, rx) = tokio::sync::mpsc::channel(100);
+
+        // Spawn on Tokio runtime
+        runtime().spawn(async move {
+            let mut stream = futures::stream::FuturesUnordered::new();
+
+            for (url, path) in mapped_jobs {
+                let s = session.clone();
+                stream.push(async move { s.download(url, path).await });
+            }
+
+            while let Some(result) = stream.next().await {
+                let summary = match result {
+                    Ok((summary, _)) => PyDownloadSummary::from(summary),
+                    Err(e) => create_fail_summary(e.to_string()),
+                };
+
+                if tx.send(summary).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        Ok(PyDownloadStream {
+            rx: Arc::new(tokio::sync::Mutex::new(rx)),
+        })
     }
 }
 
@@ -182,6 +247,7 @@ impl PySession {
 fn _reprise(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyDownloadStatus>()?;
     m.add_class::<PyDownloadSummary>()?;
+    m.add_class::<PyDownloadStream>()?;
     m.add_class::<PySession>()?;
     Ok(())
 }

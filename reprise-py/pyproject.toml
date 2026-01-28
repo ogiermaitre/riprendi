@@ -12,7 +12,19 @@ classifiers = [
     "Programming Language :: Python :: Implementation :: PyPy",
 ]
 
+[tool.ruff]
+line-length = 140
+extend-include = ["*.ipynb"]
+
+
 [tool.maturin]
 features = ["pyo3/extension-module"]
 module-name = "reprise._reprise"
 python-source = "python"
+
+[dependency-groups]
+dev = [
+    "ruff>=0.14.14",
+]
+
+
