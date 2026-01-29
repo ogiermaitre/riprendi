@@ -23,6 +23,8 @@ pub enum DownloadStatus {
     Resumed,
     /// The file already existed and was complete, so it was skipped.
     Skipped,
+    /// The file was downloaded because force mode was enabled.
+    Forced,
     /// The download failed after all retries.
     Failed,
 }
@@ -225,9 +227,11 @@ pub struct DownloadTask {
     pub pb: Option<ProgressBar>,
     pub status_signal: Arc<tokio::sync::Mutex<DownloadStatus>>,
     pub save_state_interval: Duration,
+    pub force: bool,
 }
 
 impl DownloadTask {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         job: DownloadJob,
         client: reqwest::Client,
@@ -236,6 +240,7 @@ impl DownloadTask {
         chunk_size: u64,
         pb: Option<ProgressBar>,
         save_state_interval: Duration,
+        force: bool,
     ) -> Self {
         Self {
             job,
@@ -244,8 +249,13 @@ impl DownloadTask {
             concurrency_limit,
             chunk_size,
             pb,
-            status_signal: Arc::new(tokio::sync::Mutex::new(DownloadStatus::Downloaded)),
+            status_signal: Arc::new(tokio::sync::Mutex::new(if force {
+                DownloadStatus::Forced
+            } else {
+                DownloadStatus::Downloaded
+            })),
             save_state_interval,
+            force,
         }
     }
 
@@ -275,6 +285,16 @@ impl DownloadTask {
             .and_then(|val| val.to_str().ok())
             .and_then(|val| val.parse::<u64>().ok());
 
+        if content_length.is_none() {
+            if let Some(pb) = &self.pb {
+                pb.suspend(|| eprintln!("Warning: Server did not provide Content-Length. Resume capabilities disabled."));
+            } else {
+                eprintln!(
+                    "Warning: Server did not provide Content-Length. Resume capabilities disabled."
+                );
+            }
+        }
+
         let accept_ranges = head_resp
             .headers()
             .get(ACCEPT_RANGES)
@@ -300,12 +320,27 @@ impl DownloadTask {
             .await
             .context("Failed to open file")?;
 
-        let current_file_size = file.metadata().await?.len();
+        let mut current_file_size = file.metadata().await?.len();
 
         if let Some(pb) = &self.pb {
             if let Some(len) = content_length {
                 pb.set_length(len);
             }
+        }
+
+        // Logic split: if force is enabled, we essentially reset "current_file_size" to 0
+        // and delete any state file, forcing a fresh start.
+        if self.force {
+            // We can do this check early or inside the strategy.
+            // But we need to handle the state file path logic which happens inside strategy for segmented.
+            // Actually, the state file path depends on output_path, so we can calculate it here or let the logic flow.
+            // Let's modify the flow inside strategies or right here.
+
+            // Simpler: Just set current_file_size 0 and truncate file here if force is on.
+            // But we also need to kill the .reprise file.
+
+            // The .reprise file logic is currently inside the match block.
+            // We'll handle it there.
         }
 
         // 4. Download Strategy Selection
@@ -320,6 +355,18 @@ impl DownloadTask {
                         .unwrap_or_default(),
                     ".reprise"
                 ));
+
+                // Force Mode Checks
+                if self.force {
+                    if state_path.exists() {
+                        tokio::fs::remove_file(&state_path).await?;
+                    }
+                    if current_file_size > 0 {
+                        file.set_len(0).await?;
+                        file.rewind().await?;
+                        current_file_size = 0;
+                    }
+                }
 
                 if state_path.exists() {
                     // CASE A: State Exists -> Resume
@@ -379,6 +426,12 @@ impl DownloadTask {
             _ => {
                 // FALLBACK / SMALL FILES
                 // Single stream download. No fancy resume logic here (simple restart).
+
+                if self.force && current_file_size > 0 {
+                    file.set_len(0).await?;
+                    file.rewind().await?;
+                    current_file_size = 0;
+                }
 
                 let mut already_downloaded = false;
                 // Check if already done
@@ -449,7 +502,11 @@ impl DownloadTask {
             if verified {
                 pb.finish_with_message("Verified");
             } else {
-                pb.finish_with_message("Downloaded");
+                match status {
+                    DownloadStatus::Forced => pb.finish_with_message("Forced"),
+                    DownloadStatus::Skipped => pb.finish_with_message("Skipped"),
+                    _ => pb.finish_with_message("Downloaded"),
+                }
             }
         }
 

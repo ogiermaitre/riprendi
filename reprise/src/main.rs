@@ -52,6 +52,10 @@ struct Args {
     /// Verify known file formats (gz, bz2) after download.
     #[arg(long, default_value_t = false)]
     verify: bool,
+
+    /// Force download, overwriting existing files and ignoring resume state.
+    #[arg(short, long, default_value_t = false)]
+    force: bool,
 }
 
 #[tokio::main]
@@ -78,6 +82,7 @@ async fn main() -> anyhow::Result<()> {
         .show_progress(!args.hide_progress)
         .show_summary(args.verbose)
         .verify_formats(args.verify)
+        .force_download(args.force)
         .build()?;
 
     println!("Session initialized successfully.");

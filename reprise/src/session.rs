@@ -34,6 +34,8 @@ pub struct Session {
     pub(crate) verify_formats: bool,
     /// Maximum number of retries per job.
     pub(crate) retries: u32,
+    /// Whether to force download (overwrite existing files and ignore state).
+    pub(crate) force_download: bool,
 }
 
 /// Builder for customization of a `Session`.
@@ -47,6 +49,7 @@ pub struct SessionBuilder {
     show_summary: bool,
     verify_formats: bool,
     retries: u32,
+    force_download: bool,
 }
 
 impl Default for SessionBuilder {
@@ -61,6 +64,7 @@ impl Default for SessionBuilder {
             show_summary: false,
             verify_formats: false,
             retries: 2,
+            force_download: false,
         }
     }
 }
@@ -74,6 +78,7 @@ impl SessionBuilder {
     /// - `follow_redirects`: true
     /// - `show_progress`: false
     /// - `retries`: 2
+    /// - `force_download`: false
     pub fn new() -> Self {
         Self::default()
     }
@@ -134,6 +139,12 @@ impl SessionBuilder {
         self
     }
 
+    /// Force download to overwrite existing files and ignore resume state.
+    pub fn force_download(mut self, force: bool) -> Self {
+        self.force_download = force;
+        self
+    }
+
     /// Finalize the builder and create the `Session`.
     pub fn build(self) -> anyhow::Result<Session> {
         let policy = if self.follow_redirects {
@@ -163,6 +174,7 @@ impl SessionBuilder {
             },
             verify_formats: self.verify_formats,
             retries: self.retries,
+            force_download: self.force_download,
         })
     }
 }
@@ -220,6 +232,7 @@ impl Session {
                 self.chunk_size,
                 pb.clone(),
                 self.save_state_interval,
+                self.force_download,
             );
 
             match task.run().await {

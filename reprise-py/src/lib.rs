@@ -19,6 +19,7 @@ pub enum PyDownloadStatus {
     Downloaded,
     Resumed,
     Skipped,
+    Forced,
     Failed,
 }
 
@@ -28,6 +29,7 @@ impl From<DownloadStatus> for PyDownloadStatus {
             DownloadStatus::Downloaded => PyDownloadStatus::Downloaded,
             DownloadStatus::Resumed => PyDownloadStatus::Resumed,
             DownloadStatus::Skipped => PyDownloadStatus::Skipped,
+            DownloadStatus::Forced => PyDownloadStatus::Forced,
             DownloadStatus::Failed => PyDownloadStatus::Failed,
         }
     }
