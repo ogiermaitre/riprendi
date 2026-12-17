@@ -6,6 +6,7 @@ use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Semaphore;
 
+use crate::naming::file_name_from_url;
 use crate::task::{DownloadJob, DownloadStatus, DownloadSummary, DownloadTask};
 use crate::verifier::{Bz2Verifier, GzVerifier, Verifier};
 
@@ -270,18 +271,8 @@ impl Session {
                         continue;
                     } else {
                         // Max retries reached. Return Failed summary.
-                        // We need output_path. DownloadJob has it.
-                        let output_path = job.output_path.clone().unwrap_or_else(|| {
-                            let file_name = job.url.split('/').last().unwrap_or("downloaded_file");
-                            if file_name.is_empty() {
-                                PathBuf::from("index.html")
-                            } else {
-                                PathBuf::from(file_name)
-                            }
-                        });
-
                         let fail_summary = DownloadSummary {
-                            file_path: output_path,
+                            file_path: job.resolved_output_path(),
                             total_size: None,
                             duration: start_time.elapsed(),
                             status: DownloadStatus::Failed,
@@ -338,7 +329,7 @@ impl Session {
             let filename = if let Some(path) = &output_path {
                 path.to_string_lossy().to_string()
             } else {
-                url.split('/').last().unwrap_or("").to_string()
+                file_name_from_url(&url)
             };
 
             if filename.ends_with(".gz") {

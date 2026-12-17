@@ -1314,6 +1314,7 @@ dependencies = [
  "futures",
  "httpdate",
  "indicatif",
+ "percent-encoding",
  "reqwest",
  "serde",
  "serde_json",

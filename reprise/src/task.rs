@@ -9,6 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::Semaphore;
 
+use crate::naming::file_name_from_url;
 use crate::state::{DownloadState, RemoteIdentity};
 use crate::verifier::{LengthVerifier, Verifier, VerifyOutcome};
 
@@ -170,6 +171,16 @@ pub struct DownloadJob {
     pub verifiers: Vec<Arc<dyn Verifier>>,
 }
 
+impl DownloadJob {
+    /// The path the file is written to: `output_path`, or else the file name taken from the
+    /// URL (see [`file_name_from_url`]), relative to the current directory.
+    pub fn resolved_output_path(&self) -> PathBuf {
+        self.output_path
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(file_name_from_url(&self.url)))
+    }
+}
+
 impl std::fmt::Debug for DownloadJob {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DownloadJob")
@@ -233,13 +244,7 @@ impl DownloadJobBuilder {
             }
             Some(path)
         } else if let Some(dir) = self.output_dir {
-            let file_name = self.url.split('/').last().unwrap_or("downloaded_file");
-            let file_name = if file_name.is_empty() {
-                "index.html"
-            } else {
-                file_name
-            };
-            Some(dir.join(file_name))
+            Some(dir.join(file_name_from_url(&self.url)))
         } else {
             None
         };
@@ -358,14 +363,7 @@ impl DownloadTask {
         };
 
         // 2. Determine Output Path
-        let output_path = self.job.output_path.clone().unwrap_or_else(|| {
-            let file_name = url.split('/').last().unwrap_or("downloaded_file");
-            if file_name.is_empty() {
-                PathBuf::from("index.html")
-            } else {
-                PathBuf::from(file_name)
-            }
-        });
+        let output_path = self.job.resolved_output_path();
 
         // 3. Inspect the existing file, without creating or truncating it yet: if the
         // download fails before any data arrives (e.g. 404), the disk must stay untouched.
