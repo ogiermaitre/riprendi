@@ -2,6 +2,7 @@ use anyhow::Context;
 use futures::stream::{self, StreamExt};
 use indicatif::ProgressBar;
 use reqwest::header::{ACCEPT_RANGES, CONTENT_LENGTH, RANGE};
+use reqwest::StatusCode;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -122,6 +123,12 @@ impl DownloadSummary {
 }
 
 // --- Job & Task Architecture ---
+
+/// A segment request was answered with `200 OK`: the server ignored `Range` and is sending
+/// the whole file, although HEAD advertised `Accept-Ranges: bytes`.
+#[derive(Debug, thiserror::Error)]
+#[error("server ignored the Range request (status 200)")]
+struct RangeIgnored;
 
 /// Defines parameters for a single file download.
 #[derive(Clone)]
@@ -403,7 +410,7 @@ impl DownloadTask {
                     }
 
                     let state = Arc::new(tokio::sync::Mutex::new(state));
-                    self.download_segmented(&output_path, len, state, &state_path)
+                    self.download_segmented_or_single(&output_path, len, state, &state_path)
                         .await?;
                 } else {
                     // CASE B: No State -> Fresh Start (or implicit complete check)
@@ -433,7 +440,7 @@ impl DownloadTask {
 
                         // 3. Run
                         let state = Arc::new(tokio::sync::Mutex::new(state));
-                        self.download_segmented(&output_path, len, state, &state_path)
+                        self.download_segmented_or_single(&output_path, len, state, &state_path)
                             .await?;
                     }
                 }
@@ -556,6 +563,37 @@ impl DownloadTask {
         Ok(())
     }
 
+    /// Runs the segmented download, and falls back to a single stream if the server
+    /// ignores `Range` (answers 200 instead of 206).
+    async fn download_segmented_or_single(
+        &self,
+        path: &Path,
+        total_len: u64,
+        state: Arc<tokio::sync::Mutex<DownloadState>>,
+        state_path: &Path,
+    ) -> anyhow::Result<()> {
+        match self
+            .download_segmented(path, total_len, state, state_path)
+            .await
+        {
+            Err(e) if e.is::<RangeIgnored>() => {
+                let warning = "Warning: Server ignored the Range request. Falling back to a single-stream download.";
+                if let Some(pb) = &self.pb {
+                    pb.suspend(|| eprintln!("{}", warning));
+                    pb.set_position(0);
+                } else {
+                    eprintln!("{}", warning);
+                }
+                // The partial state no longer describes anything: the file is rewritten whole.
+                if state_path.exists() {
+                    tokio::fs::remove_file(state_path).await?;
+                }
+                self.download_single(path).await
+            }
+            other => other,
+        }
+    }
+
     /// Orchestrates segmented parallel downloads.
     /// Uses bounded concurrency to prevent spawning too many tasks.
     async fn download_segmented(
@@ -605,7 +643,10 @@ impl DownloadTask {
             let state_clone = state.clone();
             let state_path_clone = state_path.to_path_buf();
 
-            tokio::spawn(async move {
+            // Plain futures rather than `tokio::spawn`: when one segment fails, dropping the
+            // stream cancels the others, so no detached task keeps writing into the file
+            // while a retry or the single-stream fallback rewrites it.
+            async move {
                 if is_completed {
                     if let Some(pb) = &pb_clone {
                         pb.inc(end - start + 1);
@@ -624,8 +665,12 @@ impl DownloadTask {
                     .await
                     .context("Failed to download chunk")?;
 
-                if !resp.status().is_success() {
-                    anyhow::bail!("Chunk download failed with status {}", resp.status());
+                // Only 206 means the server honoured the range. A 200 carries the whole file:
+                // writing it at `start` would corrupt the following segments.
+                match resp.status() {
+                    StatusCode::PARTIAL_CONTENT => {}
+                    StatusCode::OK => return Err(RangeIgnored.into()),
+                    status => anyhow::bail!("Chunk download failed with status {}", status),
                 }
 
                 // Open file for each chunk (thread-safe os-level sharing) (potentially expensive but safe)
@@ -637,14 +682,33 @@ impl DownloadTask {
 
                 file.seek(std::io::SeekFrom::Start(start)).await?;
 
+                let expected = end - start + 1;
+                let mut received = 0u64;
                 let mut stream = resp.bytes_stream();
                 while let Some(item) = stream.next().await {
                     let chunk_data = item?;
                     let len = chunk_data.len() as u64;
+                    // Never write past the segment: that would overwrite the next one.
+                    if received + len > expected {
+                        anyhow::bail!(
+                            "Segment {} too long: expected {} bytes, server sent more",
+                            i,
+                            expected
+                        );
+                    }
                     file.write_all(&chunk_data).await?;
+                    received += len;
                     if let Some(pb) = &pb_clone {
                         pb.inc(len);
                     }
+                }
+                if received != expected {
+                    anyhow::bail!(
+                        "Segment {} incomplete: expected {} bytes, received {}",
+                        i,
+                        expected,
+                        received
+                    );
                 }
 
                 // Update State atomically-ish
@@ -659,15 +723,15 @@ impl DownloadTask {
                     }
                 }
 
-                Ok(())
-            })
+                Ok::<(), anyhow::Error>(())
+            }
         });
 
         // Buffer unordered limits the number of concurrent futures being polled
         let mut stream = tasks.buffer_unordered(max_concurrent_tasks);
 
         while let Some(result) = stream.next().await {
-            result??;
+            result?;
         }
 
         Ok(())
