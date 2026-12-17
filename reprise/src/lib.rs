@@ -31,12 +31,14 @@
 //! }
 //! ```
 
+mod naming;
 mod session;
 mod state;
 mod task;
 mod verifier;
 
 // Re-exports for convenience
+pub use naming::{file_name_from_url, DEFAULT_FILE_NAME};
 pub use session::{Session, SessionBuilder, SessionLog};
 pub use state::{DownloadState, RemoteIdentity, STATE_VERSION};
 // DownloadTask is internal engine, not for public use.
