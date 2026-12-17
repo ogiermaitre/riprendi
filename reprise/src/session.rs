@@ -1,5 +1,6 @@
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -303,12 +304,45 @@ impl Session {
     /// Executes multiple jobs concurrently, respecting the global connection limit.
     ///
     /// This uses `futures::future::join_all` to run all jobs in parallel.
+    ///
+    /// Jobs that would write to the same file are not run concurrently: the first job for a path
+    /// runs, and each later one is returned as `Ok` with [`DownloadStatus::Failed`] and an error
+    /// naming the URL that owns the path. Results are in the order of `jobs`.
     pub async fn execute_all(
         &self,
         jobs: Vec<DownloadJob>,
     ) -> Vec<anyhow::Result<(DownloadSummary, Option<ProgressBar>)>> {
-        let tasks = jobs.into_iter().map(|job| self.execute(job));
+        let conflicts = output_path_conflicts(&jobs);
+        let tasks = jobs
+            .into_iter()
+            .zip(conflicts)
+            .map(|(job, conflict)| async move {
+                match conflict {
+                    Some(error) => Ok((self.conflict_summary(&job, error), None)),
+                    None => self.execute(job).await,
+                }
+            });
         futures::future::join_all(tasks).await
+    }
+
+    /// The summary of a job that was not run because another job of the batch owns its path.
+    fn conflict_summary(&self, job: &DownloadJob, error: String) -> DownloadSummary {
+        if self.show_summary {
+            let print = || println!("Download Failed: {}", error);
+            match &self.multi_progress {
+                Some(mp) => mp.suspend(print),
+                None => print(),
+            }
+        }
+        DownloadSummary {
+            file_path: job.resolved_output_path(),
+            total_size: None,
+            duration: Duration::ZERO,
+            status: DownloadStatus::Failed,
+            verified: false,
+            retries: 0,
+            error: Some(error),
+        }
     }
 
     /// Helper to download a single URL to an optional path (convenience wrapper).
@@ -323,6 +357,11 @@ impl Session {
         url: String,
         output_path: Option<PathBuf>,
     ) -> anyhow::Result<(DownloadSummary, Option<ProgressBar>)> {
+        self.execute(self.default_job(url, output_path)).await
+    }
+
+    /// The job [`Session::download`] runs: the session's format verifiers, chosen by file name.
+    fn default_job(&self, url: String, output_path: Option<PathBuf>) -> DownloadJob {
         let mut verifiers: Vec<Arc<dyn Verifier>> = Vec::new();
 
         if self.verify_formats {
@@ -339,21 +378,25 @@ impl Session {
             }
         }
 
-        let job = DownloadJob {
+        DownloadJob {
             url,
             output_path,
             verifiers,
-        };
-        self.execute(job).await
+        }
     }
 
     /// Helper to download multiple URL/Path pairs.
+    ///
+    /// Pairs that would write to the same file are handled as in [`Session::execute_all`].
     pub async fn download_all(
         &self,
         jobs: Vec<(String, Option<PathBuf>)>,
     ) -> Vec<anyhow::Result<(DownloadSummary, Option<ProgressBar>)>> {
-        let tasks = jobs.into_iter().map(|(url, path)| self.download(url, path));
-        futures::future::join_all(tasks).await
+        let jobs = jobs
+            .into_iter()
+            .map(|(url, path)| self.default_job(url, path))
+            .collect();
+        self.execute_all(jobs).await
     }
 }
 
@@ -378,4 +421,30 @@ impl SessionLog {
         file.flush().await?;
         Ok(())
     }
+}
+
+/// For each job, `None` if it may run, or the error explaining which earlier job of the batch
+/// writes to the same file.
+///
+/// Paths are compared once made absolute, so `a.gz` and `./a.gz` collide. Symbolic links and
+/// case-insensitive file systems are not taken into account.
+fn output_path_conflicts(jobs: &[DownloadJob]) -> Vec<Option<String>> {
+    let mut owners: HashMap<PathBuf, &str> = HashMap::new();
+    jobs.iter()
+        .map(|job| {
+            let path = job.resolved_output_path();
+            let key = std::path::absolute(&path).unwrap_or_else(|_| path.clone());
+            match owners.get(&key) {
+                Some(owner) => Some(format!(
+                    "output path {} is already used by {}",
+                    path.display(),
+                    owner
+                )),
+                None => {
+                    owners.insert(key, &job.url);
+                    None
+                }
+            }
+        })
+        .collect()
 }
