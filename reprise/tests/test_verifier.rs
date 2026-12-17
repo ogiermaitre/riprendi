@@ -1,5 +1,5 @@
 use async_compression::tokio::write::GzipEncoder;
-use reprise::{DownloadJobBuilder, GzVerifier, SessionBuilder, Verifier};
+use reprise::{DownloadJobBuilder, DownloadStatus, GzVerifier, SessionBuilder, Verifier};
 use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
 use wiremock::matchers::{method, path};
@@ -130,10 +130,13 @@ async fn test_download_dummy_gz_invalid() {
     // 4. Execute
     let result = session.execute(job).await;
 
-    // Should fail
-    assert!(result.is_err());
-    let err = result.err().unwrap();
-    assert!(err.to_string().contains("Custom verification failed"));
+    // A final failure is reported as Ok with status Failed, carrying the error.
+    let (summary, _) = result.expect("execute should return a summary");
+    assert_eq!(summary.status, DownloadStatus::Failed);
+    let err = summary
+        .error
+        .expect("failed summary should carry the error");
+    assert!(err.contains("Custom verification failed"), "{err}");
 
     // Cleanup
     let _ = tokio::fs::remove_dir_all(&output_dir).await;

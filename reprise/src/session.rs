@@ -222,6 +222,8 @@ impl Session {
 
         let mut attempts = 0;
         let max_retries = self.retries;
+        // Measured across all attempts, so a failure summary reports the time actually spent.
+        let start_time = std::time::Instant::now();
 
         loop {
             let task = DownloadTask::new(
@@ -271,12 +273,13 @@ impl Session {
 
                         let fail_summary = DownloadSummary {
                             file_path: output_path,
-                            total_size: None, // We might not know it if HEAD failed? Or we could try to pass it?
-                            duration: Duration::from_secs(0), // Crude approximation as we loop
+                            total_size: None,
+                            duration: start_time.elapsed(),
                             status: DownloadStatus::Failed,
                             verified: false,
                             retries: attempts,
-                            error: Some(e.to_string()),
+                            // `{:#}` keeps the cause chain ("Failed HEAD request: connection refused").
+                            error: Some(format!("{:#}", e)),
                         };
 
                         if self.show_summary {
@@ -287,7 +290,9 @@ impl Session {
                             }
                         }
 
-                        // We return Ok instead of Err so the batch continues and logs the failures.
+                        // Final failures are reported as `Ok` with `DownloadStatus::Failed`, not `Err`,
+                        // so that callers get a summary (retries, error) to log, e.g. in a `SessionLog`.
+                        // Callers must check `summary.status`.
                         return Ok((fail_summary, pb));
                     }
                 }

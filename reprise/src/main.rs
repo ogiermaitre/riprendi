@@ -130,35 +130,31 @@ async fn main() -> anyhow::Result<()> {
     let mut failed_urls = Vec::new();
 
     for (i, res) in results.into_iter().enumerate() {
-        match res {
+        // A download that failed after all retries comes back as `Ok` with status `Failed`;
+        // `Err` is only returned for errors outside the download itself.
+        let failure = match res {
+            Ok((summary, _)) if summary.status == reprise::DownloadStatus::Failed => {
+                Some(summary.error.unwrap_or_else(|| "unknown error".to_string()))
+            }
             Ok((summary, _)) => {
-                if summary.status != reprise::DownloadStatus::Skipped {
-                    total_bytes += summary.total_size.unwrap_or(0);
-                } else if let Some(size) = summary.total_size {
-                    // Even if skipped, we might want to count the bytes of the file on disk?
-                    // Usually "Total Downloaded" implies transferred bytes.
-                    // Let's count only transferred bytes (implied by non-skipped, though resume is partial).
-                    // Actually summary doesn't give "bytes_transferred", only "total_size".
-                    // For now, let's just sum total_size of successful files for "Total Data"
-                    total_bytes += size;
-                }
+                // Sum of the sizes of the files obtained, skipped ones included: the summary
+                // does not tell how many bytes were actually transferred.
+                total_bytes += summary.total_size.unwrap_or(0);
                 if summary.verified {
                     verified_count += 1;
                 }
                 success_count += 1;
+                None
             }
-            Err(e) => {
-                // If we are showing progress, the bar might have messed up the output line
-                // But indicatif usually handles it.
-                // We'll print errors at the end or if verbose?
-                // Let's print error immediately but cleaner if possible.
-                // For now, keep simple.
-                if args.verbose {
-                    eprintln!("\n[ERROR] Download failed for {}: {:#}", jobs[i].0, e);
-                }
-                fail_count += 1;
-                failed_urls.push((jobs[i].0.clone(), e.to_string()));
+            Err(e) => Some(format!("{:#}", e)),
+        };
+
+        if let Some(err) = failure {
+            if args.verbose {
+                eprintln!("\n[ERROR] Download failed for {}: {}", jobs[i].0, err);
             }
+            fail_count += 1;
+            failed_urls.push((jobs[i].0.clone(), err));
         }
     }
 
