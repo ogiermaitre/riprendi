@@ -279,27 +279,41 @@ impl DownloadTask {
             .send()
             .await
             .context("Failed HEAD request")?;
+        // An error status on HEAD is not fatal: some servers refuse HEAD (405) but serve GET.
+        // Its headers describe the error page, not the file, so they are ignored and the
+        // download falls back to a single GET, whose status decides.
+        let head_ok = head_resp.status().is_success();
+
         let content_length = head_resp
             .headers()
             .get(CONTENT_LENGTH)
+            .filter(|_| head_ok)
             .and_then(|val| val.to_str().ok())
             .and_then(|val| val.parse::<u64>().ok());
 
         if content_length.is_none() {
-            if let Some(pb) = &self.pb {
-                pb.suspend(|| eprintln!("Warning: Server did not provide Content-Length. Resume capabilities disabled."));
+            let warning = if head_ok {
+                "Warning: Server did not provide Content-Length. Resume capabilities disabled."
+                    .to_string()
             } else {
-                eprintln!(
-                    "Warning: Server did not provide Content-Length. Resume capabilities disabled."
-                );
+                format!(
+                    "Warning: HEAD request returned {}. Resume capabilities disabled.",
+                    head_resp.status()
+                )
+            };
+            if let Some(pb) = &self.pb {
+                pb.suspend(|| eprintln!("{}", warning));
+            } else {
+                eprintln!("{}", warning);
             }
         }
 
-        let accept_ranges = head_resp
-            .headers()
-            .get(ACCEPT_RANGES)
-            .map(|val| val == "bytes")
-            .unwrap_or(false);
+        let accept_ranges = head_ok
+            && head_resp
+                .headers()
+                .get(ACCEPT_RANGES)
+                .map(|val| val == "bytes")
+                .unwrap_or(false);
 
         // 2. Determine Output Path
         let output_path = self.job.output_path.clone().unwrap_or_else(|| {
@@ -311,16 +325,13 @@ impl DownloadTask {
             }
         });
 
-        // 3. Prepare File
-        // Use OpenOptions to avoid truncating existing files for resume support
-        let mut file = tokio::fs::OpenOptions::new()
-            .write(true)
-            .create(true) // Create if not exists
-            .open(&output_path)
-            .await
-            .context("Failed to open file")?;
-
-        let mut current_file_size = file.metadata().await?.len();
+        // 3. Inspect the existing file, without creating or truncating it yet: if the
+        // download fails before any data arrives (e.g. 404), the disk must stay untouched.
+        let mut current_file_size = match tokio::fs::metadata(&output_path).await {
+            Ok(meta) => meta.len(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(e) => return Err(e).context("Failed to read existing file metadata"),
+        };
 
         if let Some(pb) = &self.pb {
             if let Some(len) = content_length {
@@ -347,6 +358,15 @@ impl DownloadTask {
         match content_length {
             Some(len) if accept_ranges && len > self.chunk_size => {
                 // STRATEGY: Segmented Download (Multi-thread, Resumable)
+                // HEAD succeeded with a size and range support: the file can be created now.
+                let mut file = tokio::fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(false) // keep existing data for resume
+                    .open(&output_path)
+                    .await
+                    .context("Failed to open file")?;
+
                 let state_path = output_path.with_extension(format!(
                     "{}{}",
                     output_path
@@ -425,21 +445,10 @@ impl DownloadTask {
             }
             _ => {
                 // FALLBACK / SMALL FILES
-                // Single stream download. No fancy resume logic here (simple restart).
-
-                if self.force && current_file_size > 0 {
-                    file.set_len(0).await?;
-                    file.rewind().await?;
-                    current_file_size = 0;
-                }
-
-                let mut already_downloaded = false;
-                // Check if already done
-                if let Some(len) = content_length {
-                    if current_file_size == len {
-                        already_downloaded = true;
-                    }
-                }
+                // Single stream download. No resume: the file is rewritten from scratch by
+                // `download_single`, once the GET response is known to be successful.
+                let already_downloaded =
+                    !self.force && content_length.is_some_and(|len| current_file_size == len);
 
                 if already_downloaded {
                     *self.status_signal.lock().await = DownloadStatus::Skipped;
@@ -447,14 +456,6 @@ impl DownloadTask {
                         pb.finish_with_message("Already downloaded (Verifying...)");
                     }
                 } else {
-                    // If not accept_ranges, we MUST restart.
-                    // Or if we decided not to resume small files.
-                    // We restart.
-                    if current_file_size > 0 {
-                        // Warning: Overwriting
-                        file.set_len(0).await?;
-                        file.rewind().await?;
-                    }
                     self.download_single(&output_path).await?;
                 }
             }
@@ -529,8 +530,19 @@ impl DownloadTask {
         // Acquire 1 permit for the whole download
         let _permit = self.global_semaphore.acquire().await?;
 
-        let mut response = self.client.get(&self.job.url).send().await?;
-        let mut file = tokio::fs::File::create(path).await?;
+        let mut response = self
+            .client
+            .get(&self.job.url)
+            .send()
+            .await
+            .context("Failed GET request")?;
+        if !response.status().is_success() {
+            anyhow::bail!("GET request failed with status {}", response.status());
+        }
+        // Created (and truncated) only now that the response is known to be successful.
+        let mut file = tokio::fs::File::create(path)
+            .await
+            .context("Failed to create file")?;
 
         while let Some(chunk) = response.chunk().await? {
             let len = chunk.len() as u64;
