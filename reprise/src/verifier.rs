@@ -4,7 +4,23 @@ use indicatif::ProgressBar;
 use std::path::Path;
 use std::pin::Pin;
 use std::task::{Context, Poll};
-use tokio::io::AsyncRead;
+use tokio::io::{AsyncRead, BufReader};
+
+/// The result of a check that could be carried out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VerifyOutcome {
+    /// The file passed the check.
+    Valid,
+    /// The file failed the check. The reason says what was found, for the error message.
+    Invalid(String),
+}
+
+impl VerifyOutcome {
+    /// Whether the file passed the check.
+    pub fn is_valid(&self) -> bool {
+        matches!(self, VerifyOutcome::Valid)
+    }
+}
 
 /// A trait defining the interface for file verification strategies.
 /// Implementors can perform checks such as length validation, hash verification, or archive integrity checks.
@@ -12,13 +28,14 @@ use tokio::io::AsyncRead;
 pub trait Verifier: Send + Sync {
     /// Verifies the file at the given path.
     ///
-    /// Returns `Ok(true)` if verification succeeds, `Ok(false)` if checks fail (e.g. hash mismatch),
-    /// and `Err` if a systemic error occurs (e.g. file not found).
+    /// Returns `Ok(VerifyOutcome::Valid)` if the file passes, `Ok(VerifyOutcome::Invalid(reason))`
+    /// if it fails the check (e.g. hash mismatch, corrupted archive), and `Err` if the check
+    /// could not be carried out (e.g. file not found).
     ///
     /// # Arguments
     /// * `path` - The path to the file to verify.
     /// * `pb` - Optional progress bar to update during verification.
-    async fn verify(&self, path: &Path, pb: Option<&ProgressBar>) -> anyhow::Result<bool>;
+    async fn verify(&self, path: &Path, pb: Option<&ProgressBar>) -> anyhow::Result<VerifyOutcome>;
 }
 
 /// A wrapper around an AsyncRead that updates a progress bar.
@@ -70,9 +87,20 @@ impl LengthVerifier {
 
 #[async_trait]
 impl Verifier for LengthVerifier {
-    async fn verify(&self, path: &Path, _pb: Option<&ProgressBar>) -> anyhow::Result<bool> {
-        let metadata = tokio::fs::metadata(path).await?;
-        Ok(metadata.len() == self.expected_length)
+    async fn verify(
+        &self,
+        path: &Path,
+        _pb: Option<&ProgressBar>,
+    ) -> anyhow::Result<VerifyOutcome> {
+        let actual = tokio::fs::metadata(path).await?.len();
+        Ok(if actual == self.expected_length {
+            VerifyOutcome::Valid
+        } else {
+            VerifyOutcome::Invalid(format!(
+                "expected {} bytes, found {}",
+                self.expected_length, actual
+            ))
+        })
     }
 }
 
@@ -97,16 +125,49 @@ impl Default for ArchiveVerifier {
 
 #[async_trait]
 impl Verifier for ArchiveVerifier {
-    async fn verify(&self, _path: &Path, _pb: Option<&ProgressBar>) -> anyhow::Result<bool> {
-        Ok(true)
+    async fn verify(
+        &self,
+        _path: &Path,
+        _pb: Option<&ProgressBar>,
+    ) -> anyhow::Result<VerifyOutcome> {
+        Ok(VerifyOutcome::Valid)
     }
 }
 
-/// A verifier that attempts to decompress a Gzip file to ensure its integrity.
+/// Opens `path` for decoding: a buffered reader that advances `pb` (reset to the file size
+/// and labelled `message`) as the compressed bytes are read.
+async fn open_for_decoding(
+    path: &Path,
+    pb: Option<&ProgressBar>,
+    message: &'static str,
+) -> anyhow::Result<BufReader<ProgressReader<BufReader<tokio::fs::File>>>> {
+    let file = tokio::fs::File::open(path).await?;
+    let len = file.metadata().await?.len();
+    if let Some(pb) = pb {
+        pb.set_message(message);
+        pb.set_length(len);
+        pb.set_position(0);
+    }
+    Ok(BufReader::new(ProgressReader::new(
+        BufReader::new(file),
+        pb.cloned(),
+    )))
+}
+
+/// Decodes everything `decoder` yields, discarding the output. Any decoding error (corrupted
+/// data, truncated stream, trailing data that is not a valid stream) makes the file invalid.
+async fn decode_all<D: AsyncRead + Unpin>(mut decoder: D, format: &str) -> VerifyOutcome {
+    match tokio::io::copy(&mut decoder, &mut tokio::io::sink()).await {
+        Ok(_) => VerifyOutcome::Valid,
+        Err(e) => VerifyOutcome::Invalid(format!("invalid {} data: {}", format, e)),
+    }
+}
+
+/// A verifier that decompresses a Gzip file to ensure its integrity.
 ///
-/// It streams the file through a [`GzipDecoder`] (using `async-compression`)
-/// and discards the output. If the stream completes successfully without errors,
-/// the file is considered valid.
+/// It streams the whole file through a [`GzipDecoder`] (using `async-compression`) and
+/// discards the output. Every member of a multi-member file is decoded, and data after the
+/// last member makes the file invalid.
 pub struct GzVerifier;
 
 impl GzVerifier {
@@ -123,35 +184,19 @@ impl Default for GzVerifier {
 
 #[async_trait]
 impl Verifier for GzVerifier {
-    async fn verify(&self, path: &Path, pb: Option<&ProgressBar>) -> anyhow::Result<bool> {
-        let file = tokio::fs::File::open(path).await?;
-        let len = file.metadata().await?.len();
-
-        if let Some(pb) = pb {
-            pb.set_message("Verifying (Gzip)...");
-            pb.set_length(len);
-            pb.set_position(0);
-        }
-
-        let reader = tokio::io::BufReader::new(file);
-        // Wrap reader in progress
-        let prog_reader = ProgressReader::new(reader, pb.cloned());
-        let buf_prog = tokio::io::BufReader::new(prog_reader);
-
-        let mut decoder = GzipDecoder::new(buf_prog);
-        let mut sink = tokio::io::sink();
-
-        // We discard the output (copy to sink) just to check if it reads without error.
-        match tokio::io::copy(&mut decoder, &mut sink).await {
-            Ok(_) => Ok(true),
-            Err(_) => Ok(false),
-        }
+    async fn verify(&self, path: &Path, pb: Option<&ProgressBar>) -> anyhow::Result<VerifyOutcome> {
+        let reader = open_for_decoding(path, pb, "Verifying (Gzip)...").await?;
+        let mut decoder = GzipDecoder::new(reader);
+        // By default the decoder stops after the first member and ignores the rest of the file.
+        decoder.multiple_members(true);
+        Ok(decode_all(decoder, "gzip").await)
     }
 }
 
-/// A verifier that attempts to decompress a Bzip2 file to ensure its integrity.
+/// A verifier that decompresses a Bzip2 file to ensure its integrity.
 ///
-/// Similar to [`GzVerifier`], but for `.bz2` files.
+/// Similar to [`GzVerifier`], but for `.bz2` files. Every stream of a multi-stream file
+/// (such as Wikimedia's `*-multistream.xml.bz2` dumps) is decoded.
 pub struct Bz2Verifier;
 
 impl Bz2Verifier {
@@ -168,26 +213,11 @@ impl Default for Bz2Verifier {
 
 #[async_trait]
 impl Verifier for Bz2Verifier {
-    async fn verify(&self, path: &Path, pb: Option<&ProgressBar>) -> anyhow::Result<bool> {
-        let file = tokio::fs::File::open(path).await?;
-        let len = file.metadata().await?.len();
-
-        if let Some(pb) = pb {
-            pb.set_message("Verifying (Bz2)...");
-            pb.set_length(len);
-            pb.set_position(0);
-        }
-
-        let reader = tokio::io::BufReader::new(file);
-        let prog_reader = ProgressReader::new(reader, pb.cloned());
-        let buf_prog = tokio::io::BufReader::new(prog_reader);
-
-        let mut decoder = BzDecoder::new(buf_prog);
-        let mut sink = tokio::io::sink();
-
-        match tokio::io::copy(&mut decoder, &mut sink).await {
-            Ok(_) => Ok(true),
-            Err(_) => Ok(false),
-        }
+    async fn verify(&self, path: &Path, pb: Option<&ProgressBar>) -> anyhow::Result<VerifyOutcome> {
+        let reader = open_for_decoding(path, pb, "Verifying (Bz2)...").await?;
+        let mut decoder = BzDecoder::new(reader);
+        // By default the decoder stops after the first stream and ignores the rest of the file.
+        decoder.multiple_members(true);
+        Ok(decode_all(decoder, "bzip2").await)
     }
 }

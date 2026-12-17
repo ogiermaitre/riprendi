@@ -10,7 +10,7 @@ use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::Semaphore;
 
 use crate::state::{DownloadState, RemoteIdentity};
-use crate::verifier::{LengthVerifier, Verifier};
+use crate::verifier::{LengthVerifier, Verifier, VerifyOutcome};
 
 use serde::{Deserialize, Serialize, Serializer};
 
@@ -484,18 +484,12 @@ impl DownloadTask {
         let mut verified = false;
 
         // Standard Check: LengthVerifier (Mandatory if content_length known)
-        // Standard Check: LengthVerifier (Mandatory if content_length known)
         if let Some(expected_len) = content_length {
             let verifier = LengthVerifier::new(expected_len);
-            if !verifier.verify(&output_path, None).await? {
-                let actual = tokio::fs::metadata(&output_path).await?.len();
+            if let VerifyOutcome::Invalid(reason) = verifier.verify(&output_path, None).await? {
                 // cleanup corrupted file
                 let _ = tokio::fs::remove_file(&output_path).await;
-                anyhow::bail!(
-                    "Length verification failed. Expected {} bytes, found {}.",
-                    expected_len,
-                    actual
-                );
+                anyhow::bail!("Length verification failed: {}", reason);
             }
         }
 
@@ -506,10 +500,12 @@ impl DownloadTask {
             }
 
             for verifier in &self.job.verifiers {
-                if !verifier.verify(&output_path, self.pb.as_ref()).await? {
+                if let VerifyOutcome::Invalid(reason) =
+                    verifier.verify(&output_path, self.pb.as_ref()).await?
+                {
                     // cleanup corrupted file
                     let _ = tokio::fs::remove_file(&output_path).await;
-                    anyhow::bail!("Custom verification failed.");
+                    anyhow::bail!("Custom verification failed: {}", reason);
                 }
             }
             verified = true;

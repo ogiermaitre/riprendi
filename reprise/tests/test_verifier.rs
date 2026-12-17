@@ -1,5 +1,9 @@
-use async_compression::tokio::write::GzipEncoder;
-use reprise::{DownloadJobBuilder, DownloadStatus, GzVerifier, SessionBuilder, Verifier};
+use async_compression::tokio::write::{BzEncoder, GzipEncoder};
+use reprise::{
+    Bz2Verifier, DownloadJobBuilder, DownloadStatus, GzVerifier, SessionBuilder, Verifier,
+    VerifyOutcome,
+};
+use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
 use wiremock::matchers::{method, path};
@@ -20,8 +24,7 @@ async fn test_verify_valid_gz() {
     let verifier = GzVerifier::new();
     let result = verifier.verify(&file_path, None).await;
 
-    assert!(result.is_ok());
-    assert!(result.unwrap());
+    assert_eq!(result.unwrap(), VerifyOutcome::Valid);
 
     let _ = tokio::fs::remove_dir_all(&dir).await;
 }
@@ -39,9 +42,8 @@ async fn test_verify_invalid_gz() {
     let verifier = GzVerifier::new();
     let result = verifier.verify(&file_path, None).await;
 
-    // Result should be Ok(false) because it's a verification failure, not a system error
-    assert!(result.is_ok());
-    assert!(!result.unwrap());
+    // Ok(Invalid) because it's a verification failure, not a system error
+    assert!(matches!(result.unwrap(), VerifyOutcome::Invalid(_)));
 
     let _ = tokio::fs::remove_dir_all(&dir).await;
 }
@@ -140,4 +142,98 @@ async fn test_download_dummy_gz_invalid() {
 
     // Cleanup
     let _ = tokio::fs::remove_dir_all(&output_dir).await;
+}
+
+// --- Multi-member / multi-stream files (issue #5) ---
+
+/// About 20 kB of text, so that each compressed member has a payload worth corrupting.
+fn sample_text(seed: &str) -> Vec<u8> {
+    (0..1000)
+        .map(|i| format!("{seed} line {i}\n"))
+        .collect::<String>()
+        .into_bytes()
+}
+
+async fn gzip(data: &[u8]) -> Vec<u8> {
+    let mut encoder = GzipEncoder::new(Vec::new());
+    encoder.write_all(data).await.unwrap();
+    encoder.shutdown().await.unwrap();
+    encoder.into_inner()
+}
+
+async fn bzip2(data: &[u8]) -> Vec<u8> {
+    let mut encoder = BzEncoder::new(Vec::new());
+    encoder.write_all(data).await.unwrap();
+    encoder.shutdown().await.unwrap();
+    encoder.into_inner()
+}
+
+/// Two members of the given format, concatenated, as written by `cat a.gz b.gz`.
+async fn two_members(format: &str) -> (Vec<u8>, usize) {
+    let (first, second) = if format == "gz" {
+        (
+            gzip(&sample_text("first")).await,
+            gzip(&sample_text("second")).await,
+        )
+    } else {
+        (
+            bzip2(&sample_text("first")).await,
+            bzip2(&sample_text("second")).await,
+        )
+    };
+    let first_len = first.len();
+    ([first, second].concat(), first_len)
+}
+
+/// Writes `bytes` to a fresh file named `name` and runs the verifier for `format` on it.
+async fn verify_bytes(format: &str, name: &str, bytes: &[u8]) -> VerifyOutcome {
+    let dir: PathBuf = std::env::temp_dir().join(format!("reprise_verify_multi_{name}"));
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    tokio::fs::create_dir_all(&dir).await.unwrap();
+    let path = dir.join(format!("{name}.{format}"));
+    tokio::fs::write(&path, bytes).await.unwrap();
+    let outcome = if format == "gz" {
+        GzVerifier::new().verify(&path, None).await
+    } else {
+        Bz2Verifier::new().verify(&path, None).await
+    };
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    outcome.expect("the check should be carried out")
+}
+
+#[tokio::test]
+async fn test_multi_member_files_are_valid() {
+    for format in ["gz", "bz2"] {
+        let (bytes, _) = two_members(format).await;
+        let outcome = verify_bytes(format, &format!("valid_{format}"), &bytes).await;
+        assert_eq!(outcome, VerifyOutcome::Valid, "{format}");
+    }
+}
+
+#[tokio::test]
+async fn test_corrupted_second_member_is_invalid() {
+    for format in ["gz", "bz2"] {
+        let (mut bytes, first_len) = two_members(format).await;
+        // Flip a byte in the middle of the second member's compressed data.
+        let target = first_len + (bytes.len() - first_len) / 2;
+        bytes[target] ^= 0xFF;
+        let outcome = verify_bytes(format, &format!("corrupt_{format}"), &bytes).await;
+        assert!(
+            matches!(&outcome, VerifyOutcome::Invalid(reason) if reason.contains("invalid")),
+            "{format}: {outcome:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_trailing_data_is_invalid() {
+    for format in ["gz", "bz2"] {
+        let (mut bytes, _) = two_members(format).await;
+        bytes.extend_from_slice(b"TRAILING GARBAGE");
+        let outcome = verify_bytes(format, &format!("trailing_{format}"), &bytes).await;
+        assert!(
+            matches!(outcome, VerifyOutcome::Invalid(_)),
+            "{format}: {outcome:?}"
+        );
+    }
 }

@@ -41,4 +41,6 @@ pub use session::{Session, SessionBuilder, SessionLog};
 pub use state::{DownloadState, RemoteIdentity, STATE_VERSION};
 // DownloadTask is internal engine, not for public use.
 pub use task::{DownloadJob, DownloadJobBuilder, DownloadStatus, DownloadSummary};
-pub use verifier::{ArchiveVerifier, Bz2Verifier, GzVerifier, LengthVerifier, Verifier};
+pub use verifier::{
+    ArchiveVerifier, Bz2Verifier, GzVerifier, LengthVerifier, Verifier, VerifyOutcome,
+};
