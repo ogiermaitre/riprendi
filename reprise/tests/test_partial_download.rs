@@ -70,7 +70,7 @@ async fn test_partial_download_resume() {
     drop(file); // Ensure closed
 
     // Create State File to enable resume
-    let mut state = reprise::DownloadState::new(30, 10);
+    let mut state = reprise::DownloadState::new(30, 10, reprise::RemoteIdentity::default());
     state.chunks_completed[0] = true;
     // logic matches: output_path.with_extension(format!("{}{}", ext, ".reprise"))
     // file is .txt, so .txt.reprise

@@ -1,15 +1,15 @@
 use anyhow::Context;
 use futures::stream::{self, StreamExt};
 use indicatif::ProgressBar;
-use reqwest::header::{ACCEPT_RANGES, CONTENT_LENGTH, RANGE};
+use reqwest::header::{ACCEPT_RANGES, CONTENT_LENGTH, IF_RANGE, RANGE};
 use reqwest::StatusCode;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::Semaphore;
 
-use crate::state::DownloadState;
+use crate::state::{DownloadState, RemoteIdentity};
 use crate::verifier::{LengthVerifier, Verifier};
 
 use serde::{Deserialize, Serialize, Serializer};
@@ -124,11 +124,40 @@ impl DownloadSummary {
 
 // --- Job & Task Architecture ---
 
-/// A segment request was answered with `200 OK`: the server ignored `Range` and is sending
-/// the whole file, although HEAD advertised `Accept-Ranges: bytes`.
+/// A segment request was answered with `200 OK` and the whole file: either the server
+/// ignores `Range` although HEAD advertised `Accept-Ranges: bytes`, or the file changed
+/// since the download started (the `If-Range` validator no longer matches).
 #[derive(Debug, thiserror::Error)]
-#[error("server ignored the Range request (status 200)")]
+#[error("server sent the whole file instead of a range (status 200)")]
 struct RangeIgnored;
+
+/// Whether the local file is already the remote one: same size and, when the server gives
+/// `Last-Modified`, the same modification time, which a previous download set (like
+/// `wget -N`). Without `Last-Modified`, the size alone decides.
+fn is_already_downloaded(
+    existing: Option<&std::fs::Metadata>,
+    len: u64,
+    remote: &RemoteIdentity,
+) -> bool {
+    let Some(meta) = existing else {
+        return false;
+    };
+    if meta.len() != len {
+        return false;
+    }
+    match remote.last_modified_time() {
+        None => true,
+        Some(remote_time) => meta
+            .modified()
+            .is_ok_and(|local_time| same_second(local_time, remote_time)),
+    }
+}
+
+/// Compares two times to the second: HTTP dates have no sub-second part.
+fn same_second(a: SystemTime, b: SystemTime) -> bool {
+    let secs = |t: SystemTime| t.duration_since(UNIX_EPOCH).map(|d| d.as_secs()).ok();
+    secs(a).is_some() && secs(a) == secs(b)
+}
 
 /// Defines parameters for a single file download.
 #[derive(Clone)]
@@ -322,6 +351,12 @@ impl DownloadTask {
                 .map(|val| val == "bytes")
                 .unwrap_or(false);
 
+        let remote = if head_ok {
+            RemoteIdentity::from_headers(head_resp.headers())
+        } else {
+            RemoteIdentity::default()
+        };
+
         // 2. Determine Output Path
         let output_path = self.job.output_path.clone().unwrap_or_else(|| {
             let file_name = url.split('/').last().unwrap_or("downloaded_file");
@@ -334,31 +369,17 @@ impl DownloadTask {
 
         // 3. Inspect the existing file, without creating or truncating it yet: if the
         // download fails before any data arrives (e.g. 404), the disk must stay untouched.
-        let mut current_file_size = match tokio::fs::metadata(&output_path).await {
-            Ok(meta) => meta.len(),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        let existing = match tokio::fs::metadata(&output_path).await {
+            Ok(meta) => Some(meta),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(e).context("Failed to read existing file metadata"),
         };
+        let current_file_size = existing.as_ref().map_or(0, |meta| meta.len());
 
         if let Some(pb) = &self.pb {
             if let Some(len) = content_length {
                 pb.set_length(len);
             }
-        }
-
-        // Logic split: if force is enabled, we essentially reset "current_file_size" to 0
-        // and delete any state file, forcing a fresh start.
-        if self.force {
-            // We can do this check early or inside the strategy.
-            // But we need to handle the state file path logic which happens inside strategy for segmented.
-            // Actually, the state file path depends on output_path, so we can calculate it here or let the logic flow.
-            // Let's modify the flow inside strategies or right here.
-
-            // Simpler: Just set current_file_size 0 and truncate file here if force is on.
-            // But we also need to kill the .reprise file.
-
-            // The .reprise file logic is currently inside the match block.
-            // We'll handle it there.
         }
 
         // 4. Download Strategy Selection
@@ -383,66 +404,55 @@ impl DownloadTask {
                     ".reprise"
                 ));
 
-                // Force Mode Checks
-                if self.force {
-                    if state_path.exists() {
-                        tokio::fs::remove_file(&state_path).await?;
-                    }
-                    if current_file_size > 0 {
-                        file.set_len(0).await?;
-                        file.rewind().await?;
-                        current_file_size = 0;
-                    }
+                // Force mode ignores any saved state and any existing file.
+                if self.force && state_path.exists() {
+                    tokio::fs::remove_file(&state_path).await?;
                 }
+                let state_existed = state_path.exists();
+                let saved_state = self
+                    .load_resumable_state(&state_path, len, &remote, current_file_size)
+                    .await?;
 
-                if state_path.exists() {
-                    // CASE A: State Exists -> Resume
-                    // We trust the state file implicitly for what is done.
-                    let state = DownloadState::load_from_file(&state_path)
-                        .await?
-                        .unwrap_or_else(|| DownloadState::new(len, self.chunk_size));
-
-                    // Ensure pre-allocation size is correct (in case of corruption or previous crash before full prealloc?)
+                if let Some(state) = saved_state {
+                    // CASE A: the saved state describes this exact download -> resume.
                     if current_file_size < len {
                         file.set_len(len)
                             .await
                             .context("Failed to set file length")?;
                     }
-
                     let state = Arc::new(tokio::sync::Mutex::new(state));
                     self.download_segmented_or_single(&output_path, len, state, &state_path)
                         .await?;
-                } else {
-                    // CASE B: No State -> Fresh Start (or implicit complete check)
-                    let already_downloaded = current_file_size == len;
-
-                    if already_downloaded {
-                        // Proceed to verification, marking status as Skipped
-                        *self.status_signal.lock().await = DownloadStatus::Skipped;
-                        if let Some(pb) = &self.pb {
-                            pb.finish_with_message("Already downloaded (Verifying...)");
-                        }
-                    } else {
-                        // If file exists but size mismatch or partial -> Start Fresh
-                        if current_file_size > 0 {
-                            file.set_len(0).await?;
-                            file.rewind().await?;
-                        }
-
-                        // 1. Create & Save Initial State
-                        let mut state = DownloadState::new(len, self.chunk_size);
-                        state.save_to_file(&state_path).await?;
-
-                        // 2. Preallocate
-                        file.set_len(len)
-                            .await
-                            .context("Failed to set file length")?;
-
-                        // 3. Run
-                        let state = Arc::new(tokio::sync::Mutex::new(state));
-                        self.download_segmented_or_single(&output_path, len, state, &state_path)
-                            .await?;
+                } else if !self.force
+                    && !state_existed
+                    && is_already_downloaded(existing.as_ref(), len, &remote)
+                {
+                    // CASE B: no state and the file is already the remote one -> skip.
+                    // (With a leftover state, a full-size file is a preallocated partial one.)
+                    *self.status_signal.lock().await = DownloadStatus::Skipped;
+                    if let Some(pb) = &self.pb {
+                        pb.finish_with_message("Already downloaded (Verifying...)");
                     }
+                } else {
+                    // CASE C: fresh start.
+                    if current_file_size > 0 {
+                        file.set_len(0).await?;
+                        file.rewind().await?;
+                    }
+
+                    // 1. Create & Save Initial State
+                    let mut state = DownloadState::new(len, self.chunk_size, remote.clone());
+                    state.save_to_file(&state_path).await?;
+
+                    // 2. Preallocate
+                    file.set_len(len)
+                        .await
+                        .context("Failed to set file length")?;
+
+                    // 3. Run
+                    let state = Arc::new(tokio::sync::Mutex::new(state));
+                    self.download_segmented_or_single(&output_path, len, state, &state_path)
+                        .await?;
                 }
 
                 // Cleanup state file on success
@@ -454,8 +464,9 @@ impl DownloadTask {
                 // FALLBACK / SMALL FILES
                 // Single stream download. No resume: the file is rewritten from scratch by
                 // `download_single`, once the GET response is known to be successful.
-                let already_downloaded =
-                    !self.force && content_length.is_some_and(|len| current_file_size == len);
+                let already_downloaded = !self.force
+                    && content_length
+                        .is_some_and(|len| is_already_downloaded(existing.as_ref(), len, &remote));
 
                 if already_downloaded {
                     *self.status_signal.lock().await = DownloadStatus::Skipped;
@@ -505,6 +516,22 @@ impl DownloadTask {
         }
 
         let status = self.status_signal.lock().await.clone();
+
+        // Stamp the file with the server's modification time, so that the next run can tell
+        // it is already downloaded (see `is_already_downloaded`).
+        if status != DownloadStatus::Skipped {
+            if let Some(remote_time) = remote.last_modified_time() {
+                let path = output_path.clone();
+                tokio::task::spawn_blocking(move || {
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(path)?
+                        .set_modified(remote_time)
+                })
+                .await?
+                .context("Failed to set the file modification time")?;
+            }
+        }
 
         if let Some(pb) = &self.pb {
             if verified {
@@ -563,8 +590,48 @@ impl DownloadTask {
         Ok(())
     }
 
+    /// Loads the saved state if the download can resume from it: the state must describe
+    /// this exact download (format version, sizes, remote file identity) and the partial
+    /// file must still hold every chunk marked as done. Any other state file is
+    /// deleted with a warning, so that a stale state never marks unwritten bytes as done.
+    async fn load_resumable_state(
+        &self,
+        state_path: &Path,
+        total_len: u64,
+        remote: &RemoteIdentity,
+        current_file_size: u64,
+    ) -> anyhow::Result<Option<DownloadState>> {
+        let reason = match DownloadState::load_from_file(state_path).await {
+            Ok(None) => return Ok(None),
+            Ok(Some(state)) if !state.matches(total_len, self.chunk_size, remote) => {
+                "it does not match this download (size, chunk size or remote file changed)"
+                    .to_string()
+            }
+            Ok(Some(state)) if state.completed_end() > current_file_size => {
+                "the partial file is missing or truncated".to_string()
+            }
+            Ok(Some(state)) => return Ok(Some(state)),
+            Err(e) => format!("it is unreadable ({:#})", e),
+        };
+        self.warn(&format!(
+            "Warning: discarding {}: {}. Restarting from scratch.",
+            state_path.display(),
+            reason
+        ));
+        tokio::fs::remove_file(state_path).await?;
+        Ok(None)
+    }
+
+    /// Prints a warning to stderr without breaking the progress bar.
+    fn warn(&self, message: &str) {
+        match &self.pb {
+            Some(pb) => pb.suspend(|| eprintln!("{}", message)),
+            None => eprintln!("{}", message),
+        }
+    }
+
     /// Runs the segmented download, and falls back to a single stream if the server
-    /// ignores `Range` (answers 200 instead of 206).
+    /// sends the whole file instead of a range (Range ignored, or file changed).
     async fn download_segmented_or_single(
         &self,
         path: &Path,
@@ -577,12 +644,9 @@ impl DownloadTask {
             .await
         {
             Err(e) if e.is::<RangeIgnored>() => {
-                let warning = "Warning: Server ignored the Range request. Falling back to a single-stream download.";
+                self.warn("Warning: Server sent the whole file instead of a range (Range ignored, or file changed since the download started). Falling back to a single-stream download.");
                 if let Some(pb) = &self.pb {
-                    pb.suspend(|| eprintln!("{}", warning));
                     pb.set_position(0);
-                } else {
-                    eprintln!("{}", warning);
                 }
                 // The partial state no longer describes anything: the file is rewritten whole.
                 if state_path.exists() {
@@ -607,14 +671,14 @@ impl DownloadTask {
         let chunks_count = (total_len + chunk_size - 1) / chunk_size;
 
         // We snapshot the completed chunks to avoid locking inside the loop setup
-        let completed_snapshot = {
+        // Snapshot taken once, to avoid locking inside the loop setup. The chunk count was
+        // checked when the state was loaded (`DownloadState::matches`).
+        let (completed_snapshot, if_range) = {
             let s = state.lock().await;
-            // Basic validation
-            if s.chunks_completed.len() != chunks_count as usize {
-                // warning or resize?
-                // For now, let's assume valid from load.
-            }
-            s.chunks_completed.clone()
+            (
+                s.chunks_completed.clone(),
+                s.remote.if_range().map(str::to_string),
+            )
         };
 
         let save_interval = self.save_state_interval;
@@ -642,6 +706,7 @@ impl DownloadTask {
             let pb_clone = self.pb.clone();
             let state_clone = state.clone();
             let state_path_clone = state_path.to_path_buf();
+            let if_range = if_range.clone();
 
             // Plain futures rather than `tokio::spawn`: when one segment fails, dropping the
             // stream cancels the others, so no detached task keeps writing into the file
@@ -658,12 +723,13 @@ impl DownloadTask {
                 let _permit = semaphore.acquire().await.expect("Semaphore closed");
 
                 let range_header = format!("bytes={}-{}", start, end);
-                let resp = client
-                    .get(&url)
-                    .header(RANGE, range_header)
-                    .send()
-                    .await
-                    .context("Failed to download chunk")?;
+                let mut request = client.get(&url).header(RANGE, range_header);
+                // If the file changed since the download started, the server then answers 200
+                // with the whole new file instead of a range of it (handled as `RangeIgnored`).
+                if let Some(validator) = &if_range {
+                    request = request.header(IF_RANGE, validator.as_str());
+                }
+                let resp = request.send().await.context("Failed to download chunk")?;
 
                 // Only 206 means the server honoured the range. A 200 carries the whole file:
                 // writing it at `start` would corrupt the following segments.

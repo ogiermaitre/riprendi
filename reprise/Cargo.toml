@@ -12,6 +12,7 @@ async-compression = { version = "0.4.37", features = ["tokio", "bzip2", "gzip"] 
 async-trait = "0.1.89"
 clap = { version = "4.5.54", features = ["derive"], optional = true }
 futures = "0.3.31"
+httpdate = "1.0.4"
 indicatif = "0.18.3"
 reqwest = { version = "0.13.1", features = ["stream", "gzip", "brotli"] }
 serde = { version = "1.0.228", features = ["derive"] }

@@ -1,45 +1,120 @@
+use reqwest::header::{HeaderMap, ETAG, LAST_MODIFIED};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
-use std::time::Instant;
+use std::path::{Path, PathBuf};
+use std::time::{Instant, SystemTime};
+
+/// Version of the `.reprise` file format. A state file with another version is discarded
+/// rather than misread.
+pub const STATE_VERSION: u32 = 1;
+
+/// Identifies the remote file, from the validators of the HEAD response.
+///
+/// Used to detect that the file changed on the server between two runs (state discarded)
+/// or during a run (`If-Range` makes the server send the whole file instead of a range).
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct RemoteIdentity {
+    /// The `ETag` header, as sent.
+    pub etag: Option<String>,
+    /// The `Last-Modified` header, as sent (HTTP date).
+    pub last_modified: Option<String>,
+}
+
+impl RemoteIdentity {
+    /// Reads `ETag` and `Last-Modified` from response headers.
+    pub fn from_headers(headers: &HeaderMap) -> Self {
+        let get = |name| {
+            headers
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string)
+        };
+        Self {
+            etag: get(ETAG),
+            last_modified: get(LAST_MODIFIED),
+        }
+    }
+
+    /// The value to send in `If-Range`: the ETag if it is strong, else `Last-Modified`.
+    /// A weak ETag (`W/"…"`) is not allowed in `If-Range` (RFC 9110, 13.1.5).
+    pub fn if_range(&self) -> Option<&str> {
+        self.etag
+            .as_deref()
+            .filter(|etag| !etag.starts_with("W/"))
+            .or(self.last_modified.as_deref())
+    }
+
+    /// `Last-Modified` parsed as a time, if present and valid.
+    pub fn last_modified_time(&self) -> Option<SystemTime> {
+        self.last_modified
+            .as_deref()
+            .and_then(|s| httpdate::parse_http_date(s).ok())
+    }
+}
 
 /// Represents the persistent state of a segmented download.
 ///
 /// This struct is serialized to JSON (the `.reprise` file) and saved periodically.
 /// It tracks which chunks have been successfully downloaded, allowing the process
-/// to be killed and resumed later without losing progress.
+/// to be killed and resumed later without losing progress. It records everything a
+/// chunk index depends on (sizes, remote file identity), so that a state written for
+/// another download is detected and discarded instead of marking unwritten bytes as done.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct DownloadState {
+    /// Format version, see [`STATE_VERSION`]. Missing in files written before versioning.
+    #[serde(default)]
+    pub version: u32,
     /// Total size of the file in bytes.
-    pub total_size: Option<u64>,
-    /// Total bytes currently downloaded (informational, not strictly used for logic).
-    pub downloaded_size: u64,
+    pub total_size: u64,
+    /// Chunk size the chunk indices refer to.
+    pub chunk_size: u64,
+    /// Identity of the remote file when the download started.
+    #[serde(default)]
+    pub remote: RemoteIdentity,
     /// Boolean vector tracking completion status of each chunk index.
     pub chunks_completed: Vec<bool>,
 
-    #[serde(skip)]
-    #[serde(default = "Instant::now")]
+    #[serde(skip, default = "Instant::now")]
     pub last_saved: Instant,
 }
 
 impl DownloadState {
     /// Creates a new, empty download state for a file of `total_size` split into `chunk_size` segments.
-    ///
-    /// The number of chunks is calculated as `ceil(total_size / chunk_size)`.
-    pub fn new(total_size: u64, chunk_size: u64) -> Self {
-        // Calculate number of chunks needed, rounding up.
-        let chunks_count = ((total_size as f64) / (chunk_size as f64)).ceil() as usize;
+    pub fn new(total_size: u64, chunk_size: u64, remote: RemoteIdentity) -> Self {
         Self {
-            total_size: Some(total_size),
-            downloaded_size: 0,
-            chunks_completed: vec![false; chunks_count],
+            version: STATE_VERSION,
+            total_size,
+            chunk_size,
+            remote,
+            chunks_completed: vec![false; total_size.div_ceil(chunk_size) as usize],
             last_saved: Instant::now(),
         }
+    }
+
+    /// Whether this state describes the download of `total_size` bytes in `chunk_size`
+    /// chunks of the remote file `remote`, so that its completed chunks can be trusted.
+    pub fn matches(&self, total_size: u64, chunk_size: u64, remote: &RemoteIdentity) -> bool {
+        self.version == STATE_VERSION
+            && self.total_size == total_size
+            && self.chunk_size == chunk_size
+            && self.chunks_completed.len() as u64 == total_size.div_ceil(chunk_size)
+            && self.remote == *remote
+    }
+
+    /// End offset of the last chunk marked as done: the partial file must be at least this
+    /// long for the completed chunks to still be on disk.
+    pub fn completed_end(&self) -> u64 {
+        self.chunks_completed
+            .iter()
+            .rposition(|done| *done)
+            .map_or(0, |i| {
+                ((i as u64 + 1) * self.chunk_size).min(self.total_size)
+            })
     }
 
     /// Attempts to load the download state from a JSON file at `path`.
     ///
     /// Returns `Ok(None)` if the file does not exist, implying a fresh download or
-    /// that the previous state was cleaned up.
+    /// that the previous state was cleaned up, and `Err` if it cannot be read or parsed.
     pub async fn load_from_file(path: &Path) -> anyhow::Result<Option<Self>> {
         if !path.exists() {
             return Ok(None);
@@ -49,14 +124,16 @@ impl DownloadState {
         Ok(Some(state))
     }
 
-    /// Atomically-ish saves the current state to a JSON file at `path`.
-    ///
-    /// **Note**: This uses `tokio::fs::write`, which is not strictly atomic on all OSes
-    /// (it truncates then writes). A crash during write could corrupt the state file.
-    /// Future improvement: Write to temp file then rename.
+    /// Saves the current state to a JSON file at `path`, atomically: the state is written
+    /// to a temporary file next to it, then renamed over it, so that a crash during the
+    /// write leaves the previous state intact rather than a truncated file.
     pub async fn save_to_file(&mut self, path: &Path) -> anyhow::Result<()> {
         let content = serde_json::to_string(self)?;
-        tokio::fs::write(path, content).await?;
+        let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
+        tmp_name.push(".tmp");
+        let tmp_path: PathBuf = path.with_file_name(tmp_name);
+        tokio::fs::write(&tmp_path, content).await?;
+        tokio::fs::rename(&tmp_path, path).await?;
         self.last_saved = Instant::now();
         Ok(())
     }
