@@ -772,6 +772,11 @@ impl DownloadTask {
                         received
                     );
                 }
+                // tokio's `File` may still hold a write in flight after `write_all` returns;
+                // dropping it would lose that write's error. Flush before the chunk counts as done.
+                file.flush()
+                    .await
+                    .context("Failed to write chunk to disk")?;
 
                 // Update State atomically-ish
                 {
