@@ -30,3 +30,19 @@ async fn test_builder_configuration() {
     assert_eq!(session.save_state_interval(), Duration::from_secs(10));
     assert_eq!(session.global_max_connections(), 50);
 }
+
+#[test]
+fn test_zero_chunk_size_is_rejected() {
+    let err = SessionBuilder::new().chunk_size(0).build().err().unwrap();
+    assert!(err.to_string().contains("chunk_size"), "{err}");
+}
+
+#[test]
+fn test_zero_max_connections_is_rejected() {
+    let err = SessionBuilder::new()
+        .global_max_connections(0)
+        .build()
+        .err()
+        .unwrap();
+    assert!(err.to_string().contains("global_max_connections"), "{err}");
+}

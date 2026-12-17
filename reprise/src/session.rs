@@ -146,7 +146,16 @@ impl SessionBuilder {
     }
 
     /// Finalize the builder and create the `Session`.
+    ///
+    /// Fails if `chunk_size` or `global_max_connections` is 0: a zero chunk size cannot
+    /// split a file, and a zero connection limit would make every download wait forever.
     pub fn build(self) -> anyhow::Result<Session> {
+        anyhow::ensure!(self.chunk_size > 0, "chunk_size must be greater than 0");
+        anyhow::ensure!(
+            self.global_max_connections > 0,
+            "global_max_connections must be greater than 0"
+        );
+
         let policy = if self.follow_redirects {
             reqwest::redirect::Policy::default()
         } else {
