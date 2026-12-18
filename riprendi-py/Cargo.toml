@@ -1,0 +1,15 @@
+[package]
+name = "riprendi-py"
+version = "0.1.0-beta.1"
+edition = "2021"
+
+[lib]
+name = "_riprendi"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = { version = "0.23", features = ["extension-module", "experimental-async"] }
+tokio = { version = "1", features = ["full"] }
+riprendi_core = { path = "../riprendi", package = "riprendi", default-features = false }
+futures = "0.3.31"
+

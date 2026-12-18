@@ -1304,38 +1304,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7a2d987857b319362043e95f5353c0535c1f58eec5336fdfcf626430af7def58"
 
 [[package]]
-name = "reprise"
-version = "0.1.0-beta.1"
-dependencies = [
- "anyhow",
- "async-compression",
- "async-trait",
- "clap",
- "futures",
- "httpdate",
- "indicatif",
- "percent-encoding",
- "reqwest",
- "serde",
- "serde_json",
- "thiserror 2.0.18",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "wiremock",
-]
-
-[[package]]
-name = "reprise-py"
-version = "0.1.0-beta.1"
-dependencies = [
- "futures",
- "pyo3",
- "reprise",
- "tokio",
-]
-
-[[package]]
 name = "reqwest"
 version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1388,6 +1356,38 @@ dependencies = [
  "libc",
  "untrusted",
  "windows-sys 0.52.0",
+]
+
+[[package]]
+name = "riprendi"
+version = "0.1.0-beta.1"
+dependencies = [
+ "anyhow",
+ "async-compression",
+ "async-trait",
+ "clap",
+ "futures",
+ "httpdate",
+ "indicatif",
+ "percent-encoding",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "wiremock",
+]
+
+[[package]]
+name = "riprendi-py"
+version = "0.1.0-beta.1"
+dependencies = [
+ "futures",
+ "pyo3",
+ "riprendi",
+ "tokio",
 ]
 
 [[package]]

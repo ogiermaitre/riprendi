@@ -4,7 +4,7 @@ trigger: always_on
 
 # Tech Stack
 
-## Core Rust (`reprise/`)
+## Core Rust (`riprendi/`)
 * **Edition**: Rust 2021
 * **Async Runtime**: `tokio` (features: full)
 * **HTTP Client**: `reqwest` (features: stream, gzip, brotli)
@@ -18,7 +18,7 @@ trigger: always_on
 * **Compression**: `async-compression` (features: tokio, bzip2, gzip)
 * **Testing**: `wiremock`
 
-## Python Bindings (`reprise-py/`)
+## Python Bindings (`riprendi-py/`)
 * **Build Backend**: `maturin` (configured in root `pyproject.toml`)
 * **FFI Layer**: `pyo3`
 * **Async Bridge**: `pyo3-asyncio`

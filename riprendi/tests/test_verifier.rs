@@ -1,0 +1,239 @@
+use async_compression::tokio::write::{BzEncoder, GzipEncoder};
+use riprendi::{
+    Bz2Verifier, DownloadJobBuilder, DownloadStatus, GzVerifier, SessionBuilder, Verifier,
+    VerifyOutcome,
+};
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::io::AsyncWriteExt;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+#[tokio::test]
+async fn test_verify_valid_gz() {
+    let dir = std::env::temp_dir().join("riprendi_verify_tests_valid");
+    tokio::fs::create_dir_all(&dir).await.unwrap();
+    let file_path = dir.join("valid.gz");
+
+    // Create a valid gzip file
+    let file = tokio::fs::File::create(&file_path).await.unwrap();
+    let mut encoder = GzipEncoder::new(file);
+    encoder.write_all(b"Hello world").await.unwrap();
+    encoder.shutdown().await.unwrap();
+
+    let verifier = GzVerifier::new();
+    let result = verifier.verify(&file_path, None).await;
+
+    assert_eq!(result.unwrap(), VerifyOutcome::Valid);
+
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+}
+
+#[tokio::test]
+async fn test_verify_invalid_gz() {
+    let dir = std::env::temp_dir().join("riprendi_verify_tests_invalid");
+    tokio::fs::create_dir_all(&dir).await.unwrap();
+    let file_path = dir.join("invalid.gz");
+
+    // Create an invalid gzip file (just random text)
+    let mut file = tokio::fs::File::create(&file_path).await.unwrap();
+    file.write_all(b"This is not a gzip file").await.unwrap();
+
+    let verifier = GzVerifier::new();
+    let result = verifier.verify(&file_path, None).await;
+
+    // Ok(Invalid) because it's a verification failure, not a system error
+    assert!(matches!(result.unwrap(), VerifyOutcome::Invalid(_)));
+
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+}
+
+#[tokio::test]
+async fn test_download_dummy_gz_valid() {
+    // 1. Setup Mock Server
+    let mock_server = MockServer::start().await;
+    let file_path = "/valid.gz";
+
+    // Create valid gzip content manually
+    let mut gz_encoder = GzipEncoder::new(Vec::new());
+    gz_encoder.write_all(b"Hello from Mock").await.unwrap();
+    gz_encoder.shutdown().await.unwrap();
+    let valid_gz_bytes = gz_encoder.into_inner();
+
+    Mock::given(method("GET"))
+        .and(path(file_path))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(valid_gz_bytes))
+        .mount(&mock_server)
+        .await;
+
+    Mock::given(method("HEAD"))
+        .and(path(file_path))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&mock_server)
+        .await;
+
+    // 2. Setup Session
+    let session = SessionBuilder::new()
+        .build()
+        .expect("Failed to build session");
+
+    // 3. Setup Job with Verifier
+    let output_dir = std::env::temp_dir().join("riprendi_verify_integration_valid");
+    tokio::fs::create_dir_all(&output_dir).await.unwrap();
+    let output_file = output_dir.join("valid.gz");
+
+    let job = DownloadJobBuilder::new(format!("{}{}", mock_server.uri(), file_path))
+        .output_path(output_file.clone())
+        .add_verifier(Arc::new(GzVerifier::new()))
+        .build();
+
+    // 4. Execute
+    let result = session.execute(job).await;
+
+    assert!(result.is_ok());
+
+    // Cleanup
+    let _ = tokio::fs::remove_dir_all(&output_dir).await;
+}
+
+#[tokio::test]
+async fn test_download_dummy_gz_invalid() {
+    // 1. Setup Mock Server
+    let mock_server = MockServer::start().await;
+    let file_path = "/invalid.gz";
+
+    Mock::given(method("GET"))
+        .and(path(file_path))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Not a gzip file"))
+        .mount(&mock_server)
+        .await;
+
+    Mock::given(method("HEAD"))
+        .and(path(file_path))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&mock_server)
+        .await;
+
+    // 2. Setup Session
+    let session = SessionBuilder::new()
+        .build()
+        .expect("Failed to build session");
+
+    // 3. Setup Job with Verifier
+    let output_dir = std::env::temp_dir().join("riprendi_verify_integration_invalid");
+    tokio::fs::create_dir_all(&output_dir).await.unwrap();
+    let output_file = output_dir.join("invalid.gz");
+
+    let job = DownloadJobBuilder::new(format!("{}{}", mock_server.uri(), file_path))
+        .output_path(output_file.clone())
+        .add_verifier(Arc::new(GzVerifier::new()))
+        .build();
+
+    // 4. Execute
+    let result = session.execute(job).await;
+
+    // A final failure is reported as Ok with status Failed, carrying the error.
+    let (summary, _) = result.expect("execute should return a summary");
+    assert_eq!(summary.status, DownloadStatus::Failed);
+    let err = summary
+        .error
+        .expect("failed summary should carry the error");
+    assert!(err.contains("Custom verification failed"), "{err}");
+
+    // Cleanup
+    let _ = tokio::fs::remove_dir_all(&output_dir).await;
+}
+
+// --- Multi-member / multi-stream files (issue #5) ---
+
+/// About 20 kB of text, so that each compressed member has a payload worth corrupting.
+fn sample_text(seed: &str) -> Vec<u8> {
+    (0..1000)
+        .map(|i| format!("{seed} line {i}\n"))
+        .collect::<String>()
+        .into_bytes()
+}
+
+async fn gzip(data: &[u8]) -> Vec<u8> {
+    let mut encoder = GzipEncoder::new(Vec::new());
+    encoder.write_all(data).await.unwrap();
+    encoder.shutdown().await.unwrap();
+    encoder.into_inner()
+}
+
+async fn bzip2(data: &[u8]) -> Vec<u8> {
+    let mut encoder = BzEncoder::new(Vec::new());
+    encoder.write_all(data).await.unwrap();
+    encoder.shutdown().await.unwrap();
+    encoder.into_inner()
+}
+
+/// Two members of the given format, concatenated, as written by `cat a.gz b.gz`.
+async fn two_members(format: &str) -> (Vec<u8>, usize) {
+    let (first, second) = if format == "gz" {
+        (
+            gzip(&sample_text("first")).await,
+            gzip(&sample_text("second")).await,
+        )
+    } else {
+        (
+            bzip2(&sample_text("first")).await,
+            bzip2(&sample_text("second")).await,
+        )
+    };
+    let first_len = first.len();
+    ([first, second].concat(), first_len)
+}
+
+/// Writes `bytes` to a fresh file named `name` and runs the verifier for `format` on it.
+async fn verify_bytes(format: &str, name: &str, bytes: &[u8]) -> VerifyOutcome {
+    let dir: PathBuf = std::env::temp_dir().join(format!("riprendi_verify_multi_{name}"));
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    tokio::fs::create_dir_all(&dir).await.unwrap();
+    let path = dir.join(format!("{name}.{format}"));
+    tokio::fs::write(&path, bytes).await.unwrap();
+    let outcome = if format == "gz" {
+        GzVerifier::new().verify(&path, None).await
+    } else {
+        Bz2Verifier::new().verify(&path, None).await
+    };
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    outcome.expect("the check should be carried out")
+}
+
+#[tokio::test]
+async fn test_multi_member_files_are_valid() {
+    for format in ["gz", "bz2"] {
+        let (bytes, _) = two_members(format).await;
+        let outcome = verify_bytes(format, &format!("valid_{format}"), &bytes).await;
+        assert_eq!(outcome, VerifyOutcome::Valid, "{format}");
+    }
+}
+
+#[tokio::test]
+async fn test_corrupted_second_member_is_invalid() {
+    for format in ["gz", "bz2"] {
+        let (mut bytes, first_len) = two_members(format).await;
+        // Flip a byte in the middle of the second member's compressed data.
+        let target = first_len + (bytes.len() - first_len) / 2;
+        bytes[target] ^= 0xFF;
+        let outcome = verify_bytes(format, &format!("corrupt_{format}"), &bytes).await;
+        assert!(
+            matches!(&outcome, VerifyOutcome::Invalid(reason) if reason.contains("invalid")),
+            "{format}: {outcome:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_trailing_data_is_invalid() {
+    for format in ["gz", "bz2"] {
+        let (mut bytes, _) = two_members(format).await;
+        bytes.extend_from_slice(b"TRAILING GARBAGE");
+        let outcome = verify_bytes(format, &format!("trailing_{format}"), &bytes).await;
+        assert!(
+            matches!(outcome, VerifyOutcome::Invalid(_)),
+            "{format}: {outcome:?}"
+        );
+    }
+}

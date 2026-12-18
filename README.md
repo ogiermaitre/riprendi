@@ -1,18 +1,18 @@
-# Reprise Workspace
+# Riprendi Workspace
 
-**Reprise** is a robust, segmented download utility built in Rust. This repository contains the source code for the core Rust library/CLI and its Python bindings.
+**Riprendi** is a robust, segmented download utility built in Rust. This repository contains the source code for the core Rust library/CLI and its Python bindings.
 
 ## Project Structure
 
 This project is organized as a Cargo Workspace:
 
-- **`reprise/`**: The Core Rust library and CLI application.
+- **`riprendi/`**: The Core Rust library and CLI application.
   - Contains the specialized download engine, session management, and verification logic.
-  - [See Documentation](reprise/README.md)
+  - [See Documentation](riprendi/README.md)
 
-- **`reprise-py/`**: Python bindings for Reprise.
-  - Exposes the Reprise engine to Python via `pyo3`.
-  - [See Documentation](reprise-py/README.md)
+- **`riprendi-py/`**: Python bindings for Riprendi.
+  - Exposes the Riprendi engine to Python via `pyo3`.
+  - [See Documentation](riprendi-py/README.md)
 
 ## Building the Project
 
@@ -20,21 +20,21 @@ This project is organized as a Cargo Workspace:
 - **Rust Toolchain**: Ensure you have a recent stable version of Rust installed (via `rustup`).
 - **Python**: (Optional) Required only if building the Python bindings.
 
-### Building the Rust CLI (`reprise`)
+### Building the Rust CLI (`rpd`)
 
 To build the standalone command-line tool:
 
 ```bash
 # Build release binary
-cargo build --release -p reprise
+cargo build --release -p riprendi
 
 # Run directly
-cargo run -p reprise -- --help
+cargo run -p riprendi -- --help
 ```
 
-The binary will be located at `target/release/reprise`.
+The binary will be located at `target/release/rpd`.
 
-### Building the Python Bindings (`reprise-py`)
+### Building the Python Bindings (`riprendi-py`)
 
 The Python bindings use `maturin` as the build backend.
 
@@ -54,7 +54,7 @@ The Python bindings use `maturin` as the build backend.
     maturin build --release
     ```
 
-For more detailed Python instructions, refer to [reprise-py/README.md](reprise-py/README.md).
+For more detailed Python instructions, refer to [riprendi-py/README.md](riprendi-py/README.md).
 
 ## Development
 

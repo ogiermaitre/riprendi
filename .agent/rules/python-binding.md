@@ -2,25 +2,25 @@
 trigger: always_on
 ---
 
-# Reprise: Python Binding Architecture Rules
+# Riprendi: Python Binding Architecture Rules
 
 ## 1. Workspace Authority
 * **Strict Separation:** The project MUST be a Cargo Workspace.
-    * `reprise/` (Core): Pure Rust. **NO** `pyo3` dependencies. **NO** `cdylib` crate-type.
-    * `reprise-py/` (Bindings): The translation layer. Depends on `reprise` and `pyo3`.
-* **Zero Pollution:** Do not modify `reprise/Cargo.toml` to add Python support. All Python support lives in `reprise-py`.
+    * `riprendi/` (Core): Pure Rust. **NO** `pyo3` dependencies. **NO** `cdylib` crate-type.
+    * `riprendi-py/` (Bindings): The translation layer. Depends on `riprendi` and `pyo3`.
+* **Zero Pollution:** Do not modify `riprendi/Cargo.toml` to add Python support. All Python support lives in `riprendi-py`.
 
 ## 2. Technology Stack
 * **Build System:** `maturin` (managed via `pyproject.toml` in root).
 * **Async Runtime:** `tokio` (via `pyo3-asyncio`).
-* **Core:** `reprise` (local workspace dependency).
+* **Core:** `riprendi` (local workspace dependency).
 
 ## 3. Implementation Guidelines
 
 ### A. The "Wrapper" Pattern
-* Never expose `reprise` structs directly to Python.
-* Create "NewType" wrappers in `reprise-py` that hold the inner Rust struct.
+* Never expose `riprendi` structs directly to Python.
+* Create "NewType" wrappers in `riprendi-py` that hold the inner Rust struct.
 * **Example:**
   ```rust
   #[pyclass]
-  struct PySession { inner: reprise::Session }
+  struct PySession { inner: riprendi::Session }

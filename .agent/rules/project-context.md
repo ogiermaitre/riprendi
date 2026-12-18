@@ -2,15 +2,15 @@
 trigger: always_on
 ---
 
-# Project Context: Reprise (reprise-rs)
+# Project Context: Riprendi (riprendi)
 
 ## Overview
-**Reprise** is a high-performance, robust download utility and library written in Rust. It prioritizes correctness, integrity, and resumability over raw speed.
+**Riprendi** is a high-performance, robust download utility and library written in Rust. It prioritizes correctness, integrity, and resumability over raw speed.
 
 ## System Architecture
 The project is structured as a **Cargo Workspace** to maintain strict separation between the core logic and language bindings.
 
-### 1. Core Component (`reprise/`)
+### 1. Core Component (`riprendi/`)
 The pure Rust implementation containing both the library and the CLI binary.
 
 #### A. Library (`src/lib.rs`)
@@ -24,9 +24,9 @@ The pure Rust implementation containing both the library and the CLI binary.
 * **Interface**: `clap` (Derive API).
 * **UI**: `indicatif` for progress bars. **(Exclusive to CLI)**.
 
-### 2. Python Bindings (`reprise-py/`)
-The FFI layer exposing `reprise` to the Python ecosystem.
-* **Wrapper Pattern**: Wraps core Rust structs (e.g., `PySession` wraps `reprise::Session`).
+### 2. Python Bindings (`riprendi-py/`)
+The FFI layer exposing `riprendi` to the Python ecosystem.
+* **Wrapper Pattern**: Wraps core Rust structs (e.g., `PySession` wraps `riprendi::Session`).
 * **Async Bridge**: Maps Python `await` to Rust `tokio` Futures via `pyo3-asyncio`.
 * **Zero-Copy**: Bridges data streams to Python buffers where possible.
 

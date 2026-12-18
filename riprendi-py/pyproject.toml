@@ -1,0 +1,30 @@
+[build-system]
+requires = ["maturin>=1.0,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "riprendi"
+dynamic = ["version"]
+requires-python = ">=3.10"
+classifiers = [
+    "Programming Language :: Rust",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Programming Language :: Python :: Implementation :: PyPy",
+]
+
+[tool.ruff]
+line-length = 140
+extend-include = ["*.ipynb"]
+
+
+[tool.maturin]
+features = ["pyo3/extension-module"]
+module-name = "riprendi._riprendi"
+python-source = "python"
+
+[dependency-groups]
+dev = [
+    "ruff>=0.14.14",
+]
+
+

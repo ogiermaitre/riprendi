@@ -8,13 +8,13 @@ trigger: always_on
 The project follows a **Hub-and-Spoke** workspace architecture.
 
 ```text
-reprise-project/           <-- Workspace Root
+riprendi-project/           <-- Workspace Root
 ├── Cargo.toml             <-- Workspace Definition
 ├── pyproject.toml         <-- Python Build Config
 ├── .agent/rules/          <-- AI Context & Rules
 │
-├── reprise/               <-- [THE HUB] Core Logic
-│   └── Cargo.toml         <-- Defines "reprise" lib and associated binaries
+├── riprendi/               <-- [THE HUB] Core Logic
+│   └── Cargo.toml         <-- Defines "riprendi" lib and associated binaries
 │
-└── reprise-py/            <-- [THE SPOKE] Python Bindings
-    └── Cargo.toml         <-- Defines "reprise" python module (cdylib)
+└── riprendi-py/            <-- [THE SPOKE] Python Bindings
+    └── Cargo.toml         <-- Defines "riprendi" python module (cdylib)
