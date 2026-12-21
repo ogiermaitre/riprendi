@@ -103,7 +103,7 @@ async fn main() -> anyhow::Result<()> {
 
 ### Jobs with verifiers
 
-A `DownloadJob` sets the output path or directory and the verifiers of one download. `execute_all` runs several jobs concurrently and returns their results in the same order.
+A `DownloadJob` sets the output path or directory and the verifiers of one download. `execute_all` runs several jobs concurrently and returns their results in the same order. `execute_stream` runs them the same way but yields each result as soon as its job ends; `summary.url` tells which job it is. `download_all` and `download_stream` do the same for `(url, output_path)` pairs.
 
 ```rust no_run
 use riprendi::{Bz2Verifier, DownloadJobBuilder, SessionBuilder};

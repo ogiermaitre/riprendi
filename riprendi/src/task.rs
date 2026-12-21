@@ -37,6 +37,10 @@ pub enum DownloadStatus {
 /// Contains metadata about what was done, how long it took, and where it is.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DownloadSummary {
+    /// The URL of the job, as given (before redirects). Empty in logs written before this field
+    /// existed.
+    #[serde(default)]
+    pub url: String,
     /// The final absolute path of the downloaded file.
     pub file_path: PathBuf,
     /// The total size of the file in bytes, if known.
@@ -110,6 +114,7 @@ impl std::fmt::Display for DownloadSummary {
                 .unwrap_or_default()
                 .to_string_lossy()
         )?;
+        writeln!(f, "URL:    {}", self.url)?;
         writeln!(f, "Size:   {}", file_size_display)?;
         writeln!(f, "Time:   {:.2?}", self.duration)?;
         writeln!(
@@ -596,6 +601,7 @@ impl DownloadTask {
         }
 
         Ok(DownloadSummary {
+            url: self.job.url.clone(),
             file_path: output_path,
             total_size: content_length,
             duration,

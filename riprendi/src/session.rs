@@ -1,6 +1,8 @@
+use futures::stream::{FuturesUnordered, Stream};
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -280,6 +282,7 @@ impl Session {
                     } else {
                         // Max retries reached. Return Failed summary.
                         let fail_summary = DownloadSummary {
+                            url: job.url.clone(),
                             file_path: job.resolved_output_path(),
                             total_size: None,
                             duration: start_time.elapsed(),
@@ -312,8 +315,6 @@ impl Session {
 
     /// Executes multiple jobs concurrently, respecting the global connection limit.
     ///
-    /// This uses `futures::future::join_all` to run all jobs in parallel.
-    ///
     /// Jobs that would write to the same file are not run concurrently: the first job for a path
     /// runs, and each later one is returned as `Ok` with [`DownloadStatus::Failed`] and an error
     /// naming the URL that owns the path. Results are in the order of `jobs`.
@@ -321,17 +322,36 @@ impl Session {
         &self,
         jobs: Vec<DownloadJob>,
     ) -> Vec<anyhow::Result<DownloadSummary>> {
+        futures::future::join_all(self.batch(jobs)).await
+    }
+
+    /// Like [`Session::execute_all`], but yields each result as soon as its job ends, in
+    /// completion order. Use [`DownloadSummary::url`] to tell the results apart.
+    ///
+    /// Jobs start when the stream is first polled. Jobs rejected because another job of the batch
+    /// owns their path come first.
+    pub fn execute_stream(
+        &self,
+        jobs: Vec<DownloadJob>,
+    ) -> impl Stream<Item = anyhow::Result<DownloadSummary>> + '_ {
+        self.batch(jobs).collect::<FuturesUnordered<_>>()
+    }
+
+    /// One future per job of a batch: the job itself, or its rejection when an earlier job of
+    /// the batch writes to the same file.
+    fn batch(
+        &self,
+        jobs: Vec<DownloadJob>,
+    ) -> impl Iterator<Item = impl Future<Output = anyhow::Result<DownloadSummary>> + '_> + '_ {
         let conflicts = output_path_conflicts(&jobs);
-        let tasks = jobs
-            .into_iter()
+        jobs.into_iter()
             .zip(conflicts)
-            .map(|(job, conflict)| async move {
+            .map(move |(job, conflict)| async move {
                 match conflict {
                     Some(error) => Ok(self.conflict_summary(&job, error)),
                     None => self.execute(job).await,
                 }
-            });
-        futures::future::join_all(tasks).await
+            })
     }
 
     /// The summary of a job that was not run because another job of the batch owns its path.
@@ -344,6 +364,7 @@ impl Session {
             }
         }
         DownloadSummary {
+            url: job.url.clone(),
             file_path: job.resolved_output_path(),
             total_size: None,
             duration: Duration::ZERO,
@@ -408,6 +429,19 @@ impl Session {
             .map(|(url, path)| self.default_job(url, path))
             .collect();
         self.execute_all(jobs).await
+    }
+
+    /// Helper to download multiple URL/Path pairs, yielding each result as soon as its download
+    /// ends (see [`Session::execute_stream`]).
+    pub fn download_stream(
+        &self,
+        jobs: Vec<(String, Option<PathBuf>)>,
+    ) -> impl Stream<Item = anyhow::Result<DownloadSummary>> + '_ {
+        let jobs = jobs
+            .into_iter()
+            .map(|(url, path)| self.default_job(url, path))
+            .collect();
+        self.execute_stream(jobs)
     }
 }
 

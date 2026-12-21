@@ -9,6 +9,7 @@ class DownloadStatus(Enum):
     Failed = ...
 
 class DownloadSummary:
+    url: str  # the job's URL, as given
     file_path: str
     total_size: Optional[int]
     duration_ms: int
@@ -38,12 +39,19 @@ class Session:
         show_summary: bool = False,
         verify_formats: bool = False,
         retries: int = 2,
+        force_download: bool = False,  # download again, ignoring existing files and saved states (status Forced)
     ) -> None: ...
     async def download(self, url: str, output_path: Optional[str] = None) -> DownloadSummary:
         """Downloads one file. A failed download returns a summary with status `Failed`."""
 
     async def download_all(self, jobs: List[Tuple[str, Optional[str]]]) -> List[DownloadSummary]:
-        """Downloads `(url, output_path)` pairs concurrently; summaries in the order of `jobs`."""
+        """Downloads `(url, output_path)` pairs concurrently; summaries in the order of `jobs`.
+
+        A job that would write to the same file as an earlier one is not run: its status is `Failed`.
+        """
 
     async def download_stream(self, jobs: List[Tuple[str, Optional[str]]]) -> DownloadStream:
-        """Like `download_all`, but yields each summary as soon as its download ends."""
+        """Like `download_all`, but yields each summary as soon as its download ends.
+
+        Summaries come in completion order: tell them apart by `url`.
+        """

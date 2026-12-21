@@ -122,3 +122,38 @@ async fn test_download_all_detects_paths_written_differently() {
 
     let _ = tokio::fs::remove_dir_all(&dir).await;
 }
+
+#[tokio::test]
+async fn test_download_stream_checks_collisions_and_names_each_url() {
+    use futures::StreamExt;
+
+    let server = MockServer::start().await;
+    serve(&server, "/mirror1/data.bin", "from mirror 1", 1).await;
+    serve(&server, "/mirror2/data.bin", "from mirror 2", 0).await;
+    serve(&server, "/other.bin", "other", 1).await;
+
+    let dir = temp_dir("stream").await;
+    let first_url = format!("{}/mirror1/data.bin", server.uri());
+    let second_url = format!("{}/mirror2/data.bin", server.uri());
+    let other_url = format!("{}/other.bin", server.uri());
+    let jobs = vec![
+        (first_url.clone(), Some(dir.join("data.bin"))),
+        (second_url.clone(), Some(dir.join("data.bin"))),
+        (other_url.clone(), Some(dir.join("other.bin"))),
+    ];
+
+    let session = SessionBuilder::new().retries(0).build().unwrap();
+    let results: Vec<_> = session.download_stream(jobs).collect().await;
+    let mut results = summaries(results);
+    results.sort_by(|a, b| a.url.cmp(&b.url));
+
+    let urls: Vec<&str> = results.iter().map(|s| s.url.as_str()).collect();
+    assert_eq!(urls, [&first_url, &second_url, &other_url]);
+    assert_eq!(results[0].status, DownloadStatus::Downloaded);
+    assert_eq!(results[1].status, DownloadStatus::Failed);
+    let error = results[1].error.as_deref().unwrap();
+    assert!(error.contains(&first_url), "{error}");
+    assert_eq!(results[2].status, DownloadStatus::Downloaded);
+
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+}

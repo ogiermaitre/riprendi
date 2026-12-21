@@ -4,6 +4,8 @@ Python bindings for [riprendi](https://github.com/ogiermaitre/riprendi): resumab
 
 See the [riprendi README](https://github.com/ogiermaitre/riprendi/blob/main/riprendi/README.md#how-it-works) for how downloads are resumed, skipped and checked: the behaviour is the same from Python.
 
+The Python API covers part of the Rust one: it downloads URLs to a path or to a file name taken from the URL, and checks `.gz` and `.bz2` files with `verify_formats`. It has no jobs with an output directory and no custom verifiers: use the Rust library for those.
+
 ## Usage
 
 ```python
@@ -34,13 +36,40 @@ async def main():
     # Or one summary at a time, as each download ends
     stream = await session.download_stream([("https://example.com/c.bz2", None)])
     async for summary in stream:
-        print(summary.file_path, summary.status)
+        print(summary.url, summary.status)
 
 
 asyncio.run(main())
 ```
 
+## Session parameters
+
+| Parameter | Description | Default |
+|-----------|-------------|---------|
+| `user_agent` | `User-Agent` header. Some servers (Wikimedia) require a contact address in it. | `riprendi/<version>` |
+| `global_max_connections` | Maximum number of concurrent connections, across all downloads. | 10 |
+| `chunk_size` | Chunk size in bytes for segmented downloads. | 5242880 (5 MiB) |
+| `save_state_interval` | Minimum seconds between two saves of the resume state. | 60 |
+| `follow_redirects` | Follow HTTP redirects. | `True` |
+| `show_progress` | Show progress bars on the terminal. | `False` |
+| `show_summary` | Print a summary for each download. | `False` |
+| `verify_formats` | Decode `.gz` and `.bz2` files after download to check their content. | `False` |
+| `retries` | Retries after a failed attempt. | 2 |
+| `force_download` | Download again, ignoring existing files and saved states (status `Forced`). | `False` |
+
+In `download_all` and `download_stream`, two jobs that would write to the same file are not run together: the first one runs, the later ones get the status `Failed`.
+
 A download that fails after its retries does not raise: its summary has the status `DownloadStatus.Failed` and the reason in `error`. `RuntimeError` is raised only for errors outside the download itself.
+
+## Warnings
+
+Warnings (a saved state discarded, a server that ignores `Range`, a failed `HEAD` request) go to the standard `logging` module, under the `riprendi` logger (`riprendi.task`, ...), at the `WARNING` level. With no logging configuration, Python prints them on stderr. To silence them:
+
+```python
+import logging
+
+logging.getLogger("riprendi").setLevel(logging.ERROR)
+```
 
 ## Building from source
 

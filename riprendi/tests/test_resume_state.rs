@@ -500,6 +500,7 @@ async fn test_retry_within_a_session_is_not_a_resume() {
 fn test_speed_counts_only_downloaded_bytes_and_old_json_still_reads() {
     let mib = 1024 * 1024;
     let summary = DownloadSummary {
+        url: "http://example.com/file.bin".to_string(),
         file_path: PathBuf::from("file.bin"),
         total_size: Some(100 * mib),
         duration: Duration::from_secs(1),
@@ -518,4 +519,5 @@ fn test_speed_counts_only_downloaded_bytes_and_old_json_still_reads() {
     let parsed: DownloadSummary = serde_json::from_str(old).unwrap();
     assert_eq!(parsed.resumed_bytes, 0);
     assert_eq!(parsed.discarded_state, None);
+    assert_eq!(parsed.url, "");
 }

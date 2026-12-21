@@ -38,6 +38,8 @@ impl From<DownloadStatus> for PyDownloadStatus {
 #[pyclass(name = "DownloadSummary")]
 pub struct PyDownloadSummary {
     #[pyo3(get)]
+    url: String,
+    #[pyo3(get)]
     file_path: String,
     #[pyo3(get)]
     total_size: Option<u64>,
@@ -60,6 +62,7 @@ pub struct PyDownloadSummary {
 impl From<DownloadSummary> for PyDownloadSummary {
     fn from(s: DownloadSummary) -> Self {
         PyDownloadSummary {
+            url: s.url,
             file_path: s.file_path.to_string_lossy().to_string(),
             total_size: s.total_size,
             duration_ms: s.duration.as_millis(),
@@ -73,8 +76,11 @@ impl From<DownloadSummary> for PyDownloadSummary {
     }
 }
 
-fn create_fail_summary(error: String) -> PyDownloadSummary {
+/// A `Failed` summary for an error the core returned instead of a summary. `url` is empty when
+/// the job is not known (in a stream).
+fn create_fail_summary(url: String, error: String) -> PyDownloadSummary {
     PyDownloadSummary {
+        url,
         file_path: "".to_string(),
         total_size: None,
         duration_ms: 0,
@@ -126,7 +132,8 @@ impl PySession {
         show_progress=false,
         show_summary=false,
         verify_formats=false,
-        retries=2
+        retries=2,
+        force_download=false
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -139,6 +146,7 @@ impl PySession {
         show_summary: bool,
         verify_formats: bool,
         retries: u32,
+        force_download: bool,
     ) -> PyResult<Self> {
         let session = SessionBuilder::new()
             .user_agent(user_agent)
@@ -150,6 +158,7 @@ impl PySession {
             .show_summary(show_summary)
             .verify_formats(verify_formats)
             .retries(retries)
+            .force_download(force_download)
             .build()
             .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))?;
 
@@ -194,6 +203,7 @@ impl PySession {
             .into_iter()
             .map(|(url, path)| (url, path.map(PathBuf::from)))
             .collect();
+        let urls: Vec<String> = mapped_jobs.iter().map(|(url, _)| url.clone()).collect();
 
         // Spawn on Tokio runtime
         let handle = runtime().spawn(async move { session.download_all(mapped_jobs).await });
@@ -202,16 +212,14 @@ impl PySession {
             .await
             .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))?;
 
-        let mut py_summaries = Vec::new();
-        for res in results {
-            match res {
-                Ok(summary) => py_summaries.push(PyDownloadSummary::from(summary)),
-                Err(e) => {
-                    py_summaries.push(create_fail_summary(e.to_string()));
-                }
-            }
-        }
-        Ok(py_summaries)
+        Ok(results
+            .into_iter()
+            .zip(urls)
+            .map(|(result, url)| match result {
+                Ok(summary) => PyDownloadSummary::from(summary),
+                Err(e) => create_fail_summary(url, e.to_string()),
+            })
+            .collect())
     }
 
     async fn download_stream(
@@ -226,19 +234,14 @@ impl PySession {
 
         let (tx, rx) = tokio::sync::mpsc::channel(100);
 
-        // Spawn on Tokio runtime
+        // Spawn on Tokio runtime. The core stream checks that no two jobs write to the same file.
         runtime().spawn(async move {
-            let mut stream = futures::stream::FuturesUnordered::new();
-
-            for (url, path) in mapped_jobs {
-                let s = session.clone();
-                stream.push(async move { s.download(url, path).await });
-            }
+            let mut stream = std::pin::pin!(session.download_stream(mapped_jobs));
 
             while let Some(result) = stream.next().await {
                 let summary = match result {
                     Ok(summary) => PyDownloadSummary::from(summary),
-                    Err(e) => create_fail_summary(e.to_string()),
+                    Err(e) => create_fail_summary(String::new(), e.to_string()),
                 };
 
                 if tx.send(summary).await.is_err() {
@@ -255,6 +258,15 @@ impl PySession {
 
 #[pymodule]
 fn _riprendi(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    // The core reports warnings through `tracing`; with no tracing subscriber its "log" feature
+    // turns them into `log` records, which this logger hands to Python's `logging` (logger
+    // `riprendi.task`, ...). Only warnings cross, so that the debug records of the HTTP stack do
+    // not take the GIL. They are rare, so the Python logger levels are read on each record rather
+    // than cached: a `logging` configuration made after the import is still honoured.
+    pyo3_log::Logger::new(m.py(), pyo3_log::Caching::Nothing)?
+        .filter(log::LevelFilter::Warn)
+        .install()
+        .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))?;
     m.add_class::<PyDownloadStatus>()?;
     m.add_class::<PyDownloadSummary>()?;
     m.add_class::<PyDownloadStream>()?;
