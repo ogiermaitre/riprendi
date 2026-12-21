@@ -59,6 +59,16 @@ In `download_all` and `download_stream`, two jobs that would write to the same f
 
 A download that fails after its retries does not raise: its summary has the status `DownloadStatus.Failed` and the reason in `error`. `RuntimeError` is raised only for errors outside the download itself.
 
+## Warnings
+
+Warnings (a saved state discarded, a server that ignores `Range`, a failed `HEAD` request) go to the standard `logging` module, under the `riprendi` logger (`riprendi.task`, ...), at the `WARNING` level. With no logging configuration, Python prints them on stderr. To silence them:
+
+```python
+import logging
+
+logging.getLogger("riprendi").setLevel(logging.ERROR)
+```
+
 ## Building from source
 
 The extension is built with [maturin](https://www.maturin.rs). It needs a Rust toolchain and Python 3.10 to 3.13 (PyO3 0.23 does not support 3.14 yet).

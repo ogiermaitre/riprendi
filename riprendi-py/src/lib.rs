@@ -258,6 +258,15 @@ impl PySession {
 
 #[pymodule]
 fn _riprendi(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    // The core reports warnings through `tracing`; with no tracing subscriber its "log" feature
+    // turns them into `log` records, which this logger hands to Python's `logging` (logger
+    // `riprendi.task`, ...). Only warnings cross, so that the debug records of the HTTP stack do
+    // not take the GIL. They are rare, so the Python logger levels are read on each record rather
+    // than cached: a `logging` configuration made after the import is still honoured.
+    pyo3_log::Logger::new(m.py(), pyo3_log::Caching::Nothing)?
+        .filter(log::LevelFilter::Warn)
+        .install()
+        .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))?;
     m.add_class::<PyDownloadStatus>()?;
     m.add_class::<PyDownloadSummary>()?;
     m.add_class::<PyDownloadStream>()?;
