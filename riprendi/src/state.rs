@@ -1,6 +1,7 @@
 use reqwest::header::{HeaderMap, ETAG, LAST_MODIFIED};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime};
 
 /// Version of the `.riprendi` file format. A state file with another version is discarded
@@ -138,13 +139,27 @@ impl DownloadState {
     /// Saves the current state to a JSON file at `path`, atomically: the state is written
     /// to a temporary file next to it, then renamed over it, so that a crash during the
     /// write leaves the previous state intact rather than a truncated file.
+    ///
+    /// A save goes on in the blocking thread pool even when its future is dropped (a failed
+    /// chunk cancels the others), so it may still run while a retry saves the same state.
+    /// Hence one blocking job for the write and the rename, and a temporary file of its own
+    /// for each save: two saves never rename each other's file away.
     pub async fn save_to_file(&mut self, path: &Path) -> anyhow::Result<()> {
+        static SAVES: AtomicU64 = AtomicU64::new(0);
         let content = serde_json::to_string(self)?;
         let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
-        tmp_name.push(".tmp");
+        tmp_name.push(format!(
+            ".{}-{}.tmp",
+            std::process::id(),
+            SAVES.fetch_add(1, Ordering::Relaxed)
+        ));
         let tmp_path: PathBuf = path.with_file_name(tmp_name);
-        tokio::fs::write(&tmp_path, content).await?;
-        tokio::fs::rename(&tmp_path, path).await?;
+        let path = path.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            std::fs::write(&tmp_path, content)?;
+            std::fs::rename(&tmp_path, &path)
+        })
+        .await??;
         self.last_saved = Instant::now();
         Ok(())
     }
