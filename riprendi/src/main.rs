@@ -62,8 +62,7 @@ struct Args {
 async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
 
-    // Safety Check: Ambiguous renaming
-    // We cannot rename 10 files to the same "output.txt", so block it.
+    // `--output` names one file: it cannot apply to several URLs.
     if args.urls.len() > 1 && args.output.is_some() {
         anyhow::bail!("Cannot use --output when multiple URLs are provided.");
     }
@@ -108,8 +107,8 @@ async fn main() -> anyhow::Result<()> {
             .map(|url| (url, None))
             .collect()
     } else {
-        // Should be unreachable due to clap required group, but safe fallback
-        Vec::new()
+        // The clap group requires `urls` or `--input-file`.
+        unreachable!("clap requires URLs or an input file")
     };
 
     if jobs.is_empty() {

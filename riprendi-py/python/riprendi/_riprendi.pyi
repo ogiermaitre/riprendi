@@ -27,7 +27,7 @@ class DownloadStream:
 class Session:
     def __init__(
         self,
-        user_agent: str = "riprendi/0.1.0",
+        user_agent: str = ...,  # "riprendi/<version>"
         global_max_connections: int = 10,
         chunk_size: int = 5242880,
         save_state_interval: int = 60,

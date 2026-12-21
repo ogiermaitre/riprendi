@@ -62,7 +62,7 @@ async fn test_partial_download_resume() {
 
     // Write first 10 bytes (0s)
     let mut file = tokio::fs::File::create(&output_file).await.unwrap();
-    file.write_all(&full_content[0..10].as_bytes())
+    file.write_all(&full_content.as_bytes()[0..10])
         .await
         .unwrap();
     file.sync_all().await.unwrap();

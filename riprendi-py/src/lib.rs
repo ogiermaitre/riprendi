@@ -110,7 +110,7 @@ pub struct PySession {
 impl PySession {
     #[new]
     #[pyo3(signature = (
-        user_agent="riprendi/0.1.0",
+        user_agent=riprendi_core::DEFAULT_USER_AGENT,
         global_max_connections=10,
         chunk_size=5242880, // 5MB
         save_state_interval=60,

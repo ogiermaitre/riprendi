@@ -104,36 +104,6 @@ impl Verifier for LengthVerifier {
     }
 }
 
-/// A stub verifier for generic archive checks.
-///
-/// **Note**: This is currently a stub and always returns true.
-pub struct ArchiveVerifier {
-    // Stub for now
-}
-
-impl ArchiveVerifier {
-    pub fn new() -> Self {
-        Self {}
-    }
-}
-
-impl Default for ArchiveVerifier {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-#[async_trait]
-impl Verifier for ArchiveVerifier {
-    async fn verify(
-        &self,
-        _path: &Path,
-        _pb: Option<&ProgressBar>,
-    ) -> anyhow::Result<VerifyOutcome> {
-        Ok(VerifyOutcome::Valid)
-    }
-}
-
 /// Opens `path` for decoding: a buffered reader that advances `pb` (reset to the file size
 /// and labelled `message`) as the compressed bytes are read.
 async fn open_for_decoding(

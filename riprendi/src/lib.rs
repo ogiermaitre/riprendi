@@ -55,10 +55,8 @@ mod verifier;
 
 // Re-exports for convenience
 pub use naming::{file_name_from_url, DEFAULT_FILE_NAME};
-pub use session::{Session, SessionBuilder, SessionLog};
+pub use session::{Session, SessionBuilder, SessionLog, DEFAULT_USER_AGENT};
 pub use state::{DownloadState, RemoteIdentity, STATE_VERSION};
 // DownloadTask is internal engine, not for public use.
 pub use task::{DownloadJob, DownloadJobBuilder, DownloadStatus, DownloadSummary};
-pub use verifier::{
-    ArchiveVerifier, Bz2Verifier, GzVerifier, LengthVerifier, Verifier, VerifyOutcome,
-};
+pub use verifier::{Bz2Verifier, GzVerifier, LengthVerifier, Verifier, VerifyOutcome};

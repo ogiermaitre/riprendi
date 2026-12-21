@@ -1,3 +1,6 @@
 [workspace]
 members = ["riprendi", "riprendi-py"]
+# A bare `cargo build` / `cargo test` skips the Python extension: outside maturin it does not
+# link on macOS (Python symbols are resolved at import time).
+default-members = ["riprendi"]
 resolver = "2"

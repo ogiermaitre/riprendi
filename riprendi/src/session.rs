@@ -8,6 +8,9 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::Semaphore;
 
 use crate::naming::file_name_from_url;
+
+/// User-Agent sent when none is configured: `riprendi/<version>`.
+pub const DEFAULT_USER_AGENT: &str = concat!("riprendi/", env!("CARGO_PKG_VERSION"));
 use crate::task::{DownloadJob, DownloadStatus, DownloadSummary, DownloadTask};
 use crate::verifier::{Bz2Verifier, GzVerifier, Verifier};
 
@@ -57,7 +60,7 @@ pub struct SessionBuilder {
 impl Default for SessionBuilder {
     fn default() -> Self {
         Self {
-            user_agent: "riprendi/0.1.0".to_string(),
+            user_agent: DEFAULT_USER_AGENT.to_string(),
             global_max_connections: 10,
             chunk_size: 1024 * 1024 * 5, // 5MB default
             save_state_interval: Duration::from_secs(60),

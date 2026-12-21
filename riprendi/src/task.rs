@@ -312,8 +312,7 @@ impl DownloadTask {
         let start_time = std::time::Instant::now();
         let url = self.job.url.clone();
 
-        // 1. Head Request to get info
-        // We need content-length to know if we can do segmented download
+        // 1. HEAD request: size, range support and identity of the remote file.
         let head_resp = self
             .client
             .head(&url)
@@ -662,9 +661,8 @@ impl DownloadTask {
         state_path: &Path,
     ) -> anyhow::Result<()> {
         let chunk_size = self.chunk_size;
-        let chunks_count = (total_len + chunk_size - 1) / chunk_size;
+        let chunks_count = total_len.div_ceil(chunk_size);
 
-        // We snapshot the completed chunks to avoid locking inside the loop setup
         // Snapshot taken once, to avoid locking inside the loop setup. The chunk count was
         // checked when the state was loaded (`DownloadState::matches`).
         let (completed_snapshot, if_range) = {
@@ -677,9 +675,9 @@ impl DownloadTask {
 
         let save_interval = self.save_state_interval;
 
-        // Bounded concurrency to prevent "Spawn Bomb" on large files/small chunks
-        // This limits the number of tasks spawned and waiting on the semaphore.
-        // We multiply by 2 to ensure we always have pending tasks ready to grab a permit (pipeline saturation).
+        // Bounded number of segment futures in flight, so that a large file split into small
+        // chunks does not create them all at once. Twice the connection limit keeps a segment
+        // ready to take each permit as soon as one is released.
         let max_concurrent_tasks = std::cmp::max(self.concurrency_limit * 2, 32);
 
         let tasks = stream::iter(0..chunks_count).map(|i| {
@@ -692,7 +690,6 @@ impl DownloadTask {
                 false
             };
 
-            // Clone for closure
             let client = self.client.clone();
             let url = self.job.url.clone();
             let semaphore = self.global_semaphore.clone();
@@ -733,7 +730,7 @@ impl DownloadTask {
                     status => anyhow::bail!("Chunk download failed with status {}", status),
                 }
 
-                // Open file for each chunk (thread-safe os-level sharing) (potentially expensive but safe)
+                // Each segment opens its own handle, so segments write at their offsets independently.
                 let mut file = tokio::fs::OpenOptions::new()
                     .write(true)
                     .open(&path_clone)
@@ -776,7 +773,7 @@ impl DownloadTask {
                     .await
                     .context("Failed to write chunk to disk")?;
 
-                // Update State atomically-ish
+                // Record the chunk, and save the state if the save interval has elapsed.
                 {
                     let mut s = state_clone.lock().await;
                     if (i as usize) < s.chunks_completed.len() {

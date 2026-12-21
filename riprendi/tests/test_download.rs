@@ -113,7 +113,7 @@ async fn test_wikimedia_download() {
     let output_dir = PathBuf::from("./tmp/").join("riprendi_real_tests");
     tokio::fs::create_dir_all(&output_dir).await.unwrap();
     // Extract valid filename
-    let file_name = url.split('/').last().expect("Invalid URL");
+    let file_name = url.rsplit('/').next().expect("Invalid URL");
     let output_file = output_dir.join(file_name);
 
     println!("Downloading to: {}", output_file.display());
@@ -169,7 +169,7 @@ async fn test_multiple_wikimedia_downloads() {
     let jobs = urls
         .into_iter()
         .map(|url| {
-            let file_name = url.split('/').last().expect("Invalid URL");
+            let file_name = url.rsplit('/').next().expect("Invalid URL");
             let output_file = output_dir.join(file_name);
             println!("Queueing {} to: {}", file_name, output_file.display());
             DownloadJobBuilder::new(url.to_string())
