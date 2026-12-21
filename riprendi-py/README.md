@@ -6,6 +6,16 @@ See the [riprendi README](https://github.com/ogiermaitre/riprendi/blob/main/ripr
 
 The Python API covers part of the Rust one: it downloads URLs to a path or to a file name taken from the URL, and checks `.gz` and `.bz2` files with `verify_formats`. It has no jobs with an output directory and no custom verifiers: use the Rust library for those.
 
+## Installation
+
+```bash
+pip install riprendi
+# or, in a uv project
+uv add riprendi
+```
+
+Wheels are published for Linux (x86_64, aarch64), macOS (x86_64, arm64) and Windows (x64), for Python 3.10 and later. Elsewhere, pip builds the extension from the source distribution, which needs a Rust toolchain (see [Building from source](#building-from-source)).
+
 ## Usage
 
 ```python

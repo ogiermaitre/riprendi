@@ -18,13 +18,11 @@ riprendi is made for large files that must arrive intact: a download that stops 
 
 ### Installation
 
-From a clone of the repository:
-
 ```bash
-cargo install --path riprendi
+cargo install riprendi
 ```
 
-This installs the `rpd` command.
+This installs the `rpd` command. From a clone of the repository: `cargo install --path riprendi`.
 
 ### Usage
 
@@ -64,7 +62,7 @@ At the end, `rpd` prints a summary and lists the downloads that failed, with the
 
 ```toml
 [dependencies]
-riprendi = { git = "https://github.com/ogiermaitre/riprendi", branch = "main" }
+riprendi = "0.1"
 tokio = { version = "1", features = ["full"] }
 anyhow = "1"
 ```
