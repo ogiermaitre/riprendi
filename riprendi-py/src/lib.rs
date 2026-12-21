@@ -50,6 +50,10 @@ pub struct PyDownloadSummary {
     #[pyo3(get)]
     retries: u32,
     #[pyo3(get)]
+    resumed_bytes: u64,
+    #[pyo3(get)]
+    discarded_state: Option<String>,
+    #[pyo3(get)]
     error: Option<String>,
 }
 
@@ -62,6 +66,8 @@ impl From<DownloadSummary> for PyDownloadSummary {
             status: s.status.into(),
             verified: s.verified,
             retries: s.retries,
+            resumed_bytes: s.resumed_bytes,
+            discarded_state: s.discarded_state,
             error: s.error,
         }
     }
@@ -75,6 +81,8 @@ fn create_fail_summary(error: String) -> PyDownloadSummary {
         status: PyDownloadStatus::Failed,
         verified: false,
         retries: 0,
+        resumed_bytes: 0,
+        discarded_state: None,
         error: Some(error),
     }
 }

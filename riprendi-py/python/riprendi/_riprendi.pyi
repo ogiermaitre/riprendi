@@ -15,6 +15,8 @@ class DownloadSummary:
     status: DownloadStatus
     verified: bool
     retries: int
+    resumed_bytes: int  # bytes reused from a previous run (status Resumed), else 0
+    discarded_state: Optional[str]  # why a saved state was discarded, if one was
     error: Optional[str]
 
 class DownloadStream:

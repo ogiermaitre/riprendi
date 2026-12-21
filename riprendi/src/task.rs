@@ -20,9 +20,10 @@ use serde::{Deserialize, Serialize, Serializer};
 /// Represents the final status of a download job.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum DownloadStatus {
-    /// The file was successfully downloaded from scratch or resumed to completion.
+    /// The file was downloaded in this session (retries included).
     Downloaded,
-    /// The file was resumed (distinction currently unused, often folded into Downloaded).
+    /// The download continued from the state a previous run left: see
+    /// [`DownloadSummary::resumed_bytes`].
     Resumed,
     /// The file already existed and was complete, so it was skipped.
     Skipped,
@@ -54,6 +55,14 @@ pub struct DownloadSummary {
     pub verified: bool,
     /// Number of retries attempted.
     pub retries: u32,
+    /// Bytes already on disk from a previous run when this download resumed from its saved
+    /// state (status [`DownloadStatus::Resumed`]); 0 otherwise.
+    #[serde(default)]
+    pub resumed_bytes: u64,
+    /// Why a saved state was discarded, when one was (for example, the remote file changed):
+    /// the download then started over.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discarded_state: Option<String>,
     /// Error message if failed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -109,9 +118,22 @@ impl std::fmt::Display for DownloadSummary {
             if self.verified { "Passed" } else { "Skipped" }
         )?;
 
+        if self.resumed_bytes > 0 {
+            writeln!(
+                f,
+                "Resumed: {} bytes from a previous run",
+                self.resumed_bytes
+            )?;
+        }
+        if let Some(reason) = &self.discarded_state {
+            writeln!(f, "Saved state discarded: {}", reason)?;
+        }
         if let Some(len) = self.total_size {
             if self.duration.as_secs_f64() > 0.0 && self.status != DownloadStatus::Skipped {
-                let speed_mbps = (len as f64 / 1024.0 / 1024.0) / self.duration.as_secs_f64();
+                // Only the bytes downloaded now: resumed ones were already on disk.
+                let downloaded = len.saturating_sub(self.resumed_bytes);
+                let speed_mbps =
+                    (downloaded as f64 / 1024.0 / 1024.0) / self.duration.as_secs_f64();
                 writeln!(f, "Speed:  {:.2} MiB/s", speed_mbps)?;
             }
         }
@@ -255,6 +277,23 @@ impl DownloadJobBuilder {
 
 /// Represents the active execution context of a download.
 /// Holds references to shared resources (semaphore, client) and specific job details.
+/// What the attempts of one [`Session::execute`](crate::Session::execute) call learn about
+/// resuming, kept across its retries.
+///
+/// A retry reloads the state the failed attempt saved: that is not a resume from a previous
+/// run, so only the first state loaded that this session did not write counts as one.
+#[derive(Debug, Default)]
+pub(crate) struct ResumeTracker {
+    /// A state from a previous run was reused, and is still the basis of the download.
+    pub resumed: bool,
+    /// Bytes that state marked as done.
+    pub resumed_bytes: u64,
+    /// Why a saved state was discarded, if one was (the first reason found).
+    pub discarded_state: Option<String>,
+    /// A state written or taken over by this session exists: loading it is a retry.
+    pub state_owned: bool,
+}
+
 pub struct DownloadTask {
     pub job: DownloadJob,
     pub client: reqwest::Client,
@@ -265,6 +304,7 @@ pub struct DownloadTask {
     pub status_signal: Arc<tokio::sync::Mutex<DownloadStatus>>,
     pub save_state_interval: Duration,
     pub force: bool,
+    pub(crate) tracker: Arc<std::sync::Mutex<ResumeTracker>>,
 }
 
 impl DownloadTask {
@@ -278,6 +318,7 @@ impl DownloadTask {
         pb: Option<ProgressBar>,
         save_state_interval: Duration,
         force: bool,
+        tracker: Arc<std::sync::Mutex<ResumeTracker>>,
     ) -> Self {
         Self {
             job,
@@ -293,6 +334,7 @@ impl DownloadTask {
             })),
             save_state_interval,
             force,
+            tracker,
         }
     }
 
@@ -403,6 +445,15 @@ impl DownloadTask {
 
                 if let Some(state) = saved_state {
                     // CASE A: the saved state describes this exact download -> resume.
+                    {
+                        let mut tracker = self.tracker.lock().unwrap();
+                        if !tracker.state_owned {
+                            // Left by a previous run: this session resumes it.
+                            tracker.resumed = true;
+                            tracker.resumed_bytes = state.completed_bytes();
+                            tracker.state_owned = true;
+                        }
+                    }
                     if current_file_size < len {
                         file.set_len(len)
                             .await
@@ -431,6 +482,7 @@ impl DownloadTask {
                     // 1. Create & Save Initial State
                     let mut state = DownloadState::new(len, self.chunk_size, remote.clone());
                     state.save_to_file(&state_path).await?;
+                    self.tracker.lock().unwrap().state_owned = true;
 
                     // 2. Preallocate
                     file.set_len(len)
@@ -502,7 +554,18 @@ impl DownloadTask {
             verified = true;
         }
 
-        let status = self.status_signal.lock().await.clone();
+        let mut status = self.status_signal.lock().await.clone();
+        let (resumed, resumed_bytes, discarded_state) = {
+            let tracker = self.tracker.lock().unwrap();
+            (
+                tracker.resumed,
+                tracker.resumed_bytes,
+                tracker.discarded_state.clone(),
+            )
+        };
+        if resumed && status == DownloadStatus::Downloaded {
+            status = DownloadStatus::Resumed;
+        }
 
         // Stamp the file with the server's modification time, so that the next run can tell
         // it is already downloaded (see `is_already_downloaded`).
@@ -539,6 +602,8 @@ impl DownloadTask {
             status,
             verified,
             retries: 0,
+            resumed_bytes: if resumed { resumed_bytes } else { 0 },
+            discarded_state,
             error: None,
         })
     }
@@ -602,6 +667,11 @@ impl DownloadTask {
             state_path.display(),
             reason
         ));
+        self.tracker
+            .lock()
+            .unwrap()
+            .discarded_state
+            .get_or_insert(reason);
         tokio::fs::remove_file(state_path).await?;
         Ok(None)
     }
@@ -637,6 +707,17 @@ impl DownloadTask {
                 // The partial state no longer describes anything: the file is rewritten whole.
                 if state_path.exists() {
                     tokio::fs::remove_file(state_path).await?;
+                }
+                {
+                    let mut tracker = self.tracker.lock().unwrap();
+                    if tracker.resumed {
+                        // The bytes of the previous run are not reused after all.
+                        tracker.resumed = false;
+                        tracker.resumed_bytes = 0;
+                        tracker.discarded_state.get_or_insert_with(|| {
+                            "the server sent the whole file instead of a range".to_string()
+                        });
+                    }
                 }
                 self.download_single(path).await
             }

@@ -11,7 +11,7 @@ use crate::naming::file_name_from_url;
 
 /// User-Agent sent when none is configured: `riprendi/<version>`.
 pub const DEFAULT_USER_AGENT: &str = concat!("riprendi/", env!("CARGO_PKG_VERSION"));
-use crate::task::{DownloadJob, DownloadStatus, DownloadSummary, DownloadTask};
+use crate::task::{DownloadJob, DownloadStatus, DownloadSummary, DownloadTask, ResumeTracker};
 use crate::verifier::{Bz2Verifier, GzVerifier, Verifier};
 
 /// The central manager for download operations.
@@ -239,6 +239,8 @@ impl Session {
         let max_retries = self.retries;
         // Measured across all attempts, so a failure summary reports the time actually spent.
         let start_time = std::time::Instant::now();
+        // Shared by the attempts, so that a retry is not taken for a resume from a previous run.
+        let tracker = Arc::new(std::sync::Mutex::new(ResumeTracker::default()));
 
         loop {
             let task = DownloadTask::new(
@@ -250,6 +252,7 @@ impl Session {
                 pb.clone(),
                 self.save_state_interval,
                 self.force_download,
+                tracker.clone(),
             );
 
             match task.run().await {
@@ -283,6 +286,8 @@ impl Session {
                             status: DownloadStatus::Failed,
                             verified: false,
                             retries: attempts,
+                            resumed_bytes: 0,
+                            discarded_state: tracker.lock().unwrap().discarded_state.clone(),
                             // `{:#}` keeps the cause chain ("Failed HEAD request: connection refused").
                             error: Some(format!("{:#}", e)),
                         };
@@ -345,6 +350,8 @@ impl Session {
             status: DownloadStatus::Failed,
             verified: false,
             retries: 0,
+            resumed_bytes: 0,
+            discarded_state: None,
             error: Some(error),
         }
     }

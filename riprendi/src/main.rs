@@ -137,6 +137,7 @@ async fn main() -> anyhow::Result<()> {
     let mut verified_count = 0;
     let mut fail_count = 0;
     let mut total_bytes = 0u64;
+    let mut downloaded_bytes = 0u64;
     let mut failed_urls = Vec::new();
 
     for (i, res) in results.into_iter().enumerate() {
@@ -147,9 +148,13 @@ async fn main() -> anyhow::Result<()> {
                 Some(summary.error.unwrap_or_else(|| "unknown error".to_string()))
             }
             Ok(summary) => {
-                // Sum of the sizes of the files obtained, skipped ones included: the summary
-                // does not tell how many bytes were actually transferred.
-                total_bytes += summary.total_size.unwrap_or(0);
+                // Sizes of the files obtained, skipped ones included; the speed only counts
+                // the bytes downloaded now (not skipped files, not resumed bytes).
+                let size = summary.total_size.unwrap_or(0);
+                total_bytes += size;
+                if summary.status != riprendi::DownloadStatus::Skipped {
+                    downloaded_bytes += size.saturating_sub(summary.resumed_bytes);
+                }
                 if summary.verified {
                     verified_count += 1;
                 }
@@ -184,7 +189,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     if total_duration.as_secs_f64() > 0.0 {
-        let avg_speed = (total_bytes as f64 / 1024.0 / 1024.0) / total_duration.as_secs_f64();
+        let avg_speed = (downloaded_bytes as f64 / 1024.0 / 1024.0) / total_duration.as_secs_f64();
         println!("Average Speed:  {:.2} MiB/s", avg_speed);
     }
 

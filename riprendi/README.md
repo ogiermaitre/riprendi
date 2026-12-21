@@ -99,7 +99,7 @@ async fn main() -> anyhow::Result<()> {
 }
 ```
 
-`summary.status` is `Downloaded`, `Skipped` (already present), `Forced` (downloaded with `force_download` set) or `Failed`.
+`summary.status` is `Downloaded`, `Resumed` (continued from the state a previous run left; `summary.resumed_bytes` says how much was reused), `Skipped` (already present), `Forced` (downloaded with `force_download` set) or `Failed`. When a saved state could not be used, `summary.discarded_state` says why. A retry within the same call is not a resume: it shows in `summary.retries`.
 
 ### Jobs with verifiers
 
