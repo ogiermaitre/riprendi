@@ -1,6 +1,4 @@
-use std::path::PathBuf;
-
-use riprendi::{DownloadJobBuilder, GzVerifier, SessionBuilder};
+use riprendi::{Bz2Verifier, DownloadJobBuilder, GzVerifier, SessionBuilder};
 use std::sync::Arc;
 use tokio::io::AsyncReadExt;
 use wiremock::matchers::{header, method, path};
@@ -86,114 +84,68 @@ async fn test_segmented_download() {
     let _ = tokio::fs::remove_file(&output_file).await;
 }
 
+/// Downloads real files over the network, from the URLs in `RIPRENDI_TEST_URLS` (separated by
+/// spaces), into a temporary directory. `.gz` and `.bz2` files are verified.
+///
+/// Ignored by default. Run it with, for example:
+///
+/// ```text
+/// RIPRENDI_TEST_URLS="https://dumps.wikimedia.org/other/.../file.bz2" \
+/// RIPRENDI_TEST_USER_AGENT="my-test/1.0 (me@example.org)" \
+///     cargo test -p riprendi --test test_download -- --ignored --nocapture
+/// ```
+///
+/// Some servers, Wikimedia's among them, require a User-Agent with a contact.
 #[tokio::test]
 #[ignore]
-async fn test_wikimedia_download() {
-    // This test is ignored by default and must be run explicitly.
-    // Use `cargo test -- --ignored` or `cargo test --test test_download -- --ignored`
-    println!("Running explicit large download test...");
+async fn test_real_downloads() {
+    let urls: Vec<String> = std::env::var("RIPRENDI_TEST_URLS")
+        .expect("set RIPRENDI_TEST_URLS to the URLs to download, separated by spaces")
+        .split_whitespace()
+        .map(str::to_string)
+        .collect();
+    assert!(!urls.is_empty(), "RIPRENDI_TEST_URLS holds no URL");
 
-    let url = "https://mirror.accum.se/mirror/wikimedia.org/dumps/frwiki/20260101/frwiki-20260101-all-titles-in-ns0.gz";
-    // let url = "https://mirror.accum.se/mirror/wikimedia.org/dumps/frwiki/20260101/frwiki-20260101-categorylinks.sql.gz";
-
-    // Setup Session
-    // Wikimedia requires a descriptive User-Agent.
-    let session = SessionBuilder::new()
-        .user_agent(
-            "riprendi-test-bot/0.1.0 (https://github.com/example/riprendi; bogus@example.com)",
-        )
-        .global_max_connections(2) // Single connection to avoid 503
-        .chunk_size(10 * 1024 * 1024) // 10MB chunks
-        .show_progress(false)
-        .show_summary(true)
-        .build()
-        .expect("Failed to build session");
-
-    // Output path
-    let output_dir = PathBuf::from("./tmp/").join("riprendi_real_tests");
-    tokio::fs::create_dir_all(&output_dir).await.unwrap();
-    // Extract valid filename
-    let file_name = url.rsplit('/').next().expect("Invalid URL");
-    let output_file = output_dir.join(file_name);
-
-    println!("Downloading to: {}", output_file.display());
-
-    let job = DownloadJobBuilder::new(url)
-        .output_path(output_file.clone())
-        .add_verifier(Arc::new(GzVerifier::new()))
-        .build();
-
-    let start = std::time::Instant::now();
-    let summary = session.execute(job).await.expect("Download failed");
-    println!("Returned Summary: {:?}", summary);
-    let duration = start.elapsed();
-
-    println!("Download completed in {:.2?}", duration);
-
-    // Verify existence and size
-    let metadata = tokio::fs::metadata(&output_file)
-        .await
-        .expect("File should exist");
-    assert!(metadata.len() > 0, "File should not be empty");
-    println!("File size: {} bytes", metadata.len());
-
-    // Optional: Cleanup (commented out to inspect)
-    // let _ = tokio::fs::remove_file(&output_file).await;
-}
-
-#[tokio::test]
-#[ignore]
-async fn test_multiple_wikimedia_downloads() {
-    println!("Running explicit multiple download test...");
-
-    let urls = vec![
-        "https://mirror.accum.se/mirror/wikimedia.org/dumps/frwiki/20260101/frwiki-20260101-all-titles-in-ns0.gz",
-        "https://mirror.accum.se/mirror/wikimedia.org/dumps/frwiki/20260101/frwiki-20260101-category.sql.gz",
-    ];
-
-    // Setup Session
-    let session = SessionBuilder::new()
-        .user_agent(
-            "riprendi-test-bot/0.1.0 (https://github.com/example/riprendi; bogus@example.com)",
-        )
+    let mut builder = SessionBuilder::new()
         .global_max_connections(2)
         .chunk_size(10 * 1024 * 1024)
         .show_progress(true)
-        .show_summary(true)
-        .build()
-        .expect("Failed to build session");
+        .show_summary(true);
+    if let Ok(user_agent) = std::env::var("RIPRENDI_TEST_USER_AGENT") {
+        builder = builder.user_agent(user_agent);
+    }
+    let session = builder.build().expect("Failed to build session");
 
-    let output_dir = PathBuf::from("./tmp/").join("riprendi_multiple_tests");
+    let output_dir = std::env::temp_dir().join("riprendi_real_downloads");
     tokio::fs::create_dir_all(&output_dir).await.unwrap();
+    println!("Downloading into {}", output_dir.display());
 
     let jobs = urls
-        .into_iter()
+        .iter()
         .map(|url| {
-            let file_name = url.rsplit('/').next().expect("Invalid URL");
-            let output_file = output_dir.join(file_name);
-            println!("Queueing {} to: {}", file_name, output_file.display());
-            DownloadJobBuilder::new(url.to_string())
-                .output_path(output_file)
-                .add_verifier(Arc::new(GzVerifier::new()))
-                .build()
+            let mut job = DownloadJobBuilder::new(url.clone()).output_dir(&output_dir);
+            let name = riprendi::file_name_from_url(url);
+            if name.ends_with(".gz") {
+                job = job.add_verifier(Arc::new(GzVerifier::new()));
+            } else if name.ends_with(".bz2") {
+                job = job.add_verifier(Arc::new(Bz2Verifier::new()));
+            }
+            job.build()
         })
         .collect();
 
-    let start = std::time::Instant::now();
-    let results = session.execute_all(jobs).await;
-    let duration = start.elapsed();
-
-    println!("Total Batch Download Duration: {:.2?}", duration);
-
-    for result in results {
-        let summary = result.expect("One of the downloads failed");
-        println!("Summary: {:?}", summary);
-
-        // Verify existence
-        let metadata = tokio::fs::metadata(&summary.file_path)
-            .await
-            .expect("File should exist");
-        assert!(metadata.len() > 0, "File should not be empty");
+    for (url, result) in urls.iter().zip(session.execute_all(jobs).await) {
+        let summary = result.expect("execute_all should return a summary");
+        assert_ne!(
+            summary.status,
+            riprendi::DownloadStatus::Failed,
+            "{url}: {:?}",
+            summary.error
+        );
+        let name = riprendi::file_name_from_url(url);
+        if name.ends_with(".gz") || name.ends_with(".bz2") {
+            assert!(summary.verified, "{url} should have been verified");
+        }
     }
 }
 
