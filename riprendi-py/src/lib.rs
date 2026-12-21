@@ -93,7 +93,7 @@ impl PyDownloadStream {
     async fn next(&self) -> PyResult<PyObject> {
         let mut rx = self.rx.lock().await;
         match rx.recv().await {
-            Some(summary) => Python::with_gil(|py| Ok(summary.into_py_any(py)?)),
+            Some(summary) => Python::with_gil(|py| summary.into_py_any(py)),
             None => Err(PyErr::new::<pyo3::exceptions::PyStopAsyncIteration, _>(
                 "stream exhausted",
             )),
