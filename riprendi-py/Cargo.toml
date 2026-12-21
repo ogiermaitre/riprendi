@@ -1,6 +1,6 @@
 [package]
 name = "riprendi-py"
-version = "0.1.0-beta.1"
+version = "0.1.0"
 edition = "2021"
 description = "Python bindings for riprendi (built with maturin, not published on crates.io)"
 license = "MIT OR Apache-2.0"
