@@ -44,6 +44,14 @@ impl RemoteIdentity {
             .or(self.last_modified.as_deref())
     }
 
+    /// Whether a file this identity describes on another server is the same file: both
+    /// servers give the same `Last-Modified` (mirrors keep the time of the file they copy).
+    /// ETags cannot be compared across servers: each server makes its own.
+    fn same_file_elsewhere(&self, other: &RemoteIdentity) -> bool {
+        self.last_modified_time()
+            .is_some_and(|time| other.last_modified_time() == Some(time))
+    }
+
     /// `Last-Modified` parsed as a time, if present and valid.
     pub fn last_modified_time(&self) -> Option<SystemTime> {
         self.last_modified
@@ -69,6 +77,10 @@ pub struct DownloadState {
     pub chunk_size: u64,
     /// Identity of the remote file when the download started.
     pub remote: RemoteIdentity,
+    /// Origin (scheme, host, port) of the server `remote` comes from. Absent in states written
+    /// before it existed: those are only reused on a strict match of `remote`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
     /// Boolean vector tracking completion status of each chunk index.
     pub chunks_completed: Vec<bool>,
 
@@ -78,25 +90,52 @@ pub struct DownloadState {
 
 impl DownloadState {
     /// Creates a new, empty download state for a file of `total_size` split into `chunk_size` segments.
-    pub fn new(total_size: u64, chunk_size: u64, remote: RemoteIdentity) -> Self {
+    pub fn new(total_size: u64, chunk_size: u64, remote: RemoteIdentity, origin: String) -> Self {
         Self {
             version: STATE_VERSION,
             total_size,
             chunk_size,
             remote,
+            origin: Some(origin),
             chunks_completed: vec![false; total_size.div_ceil(chunk_size) as usize],
             last_saved: Instant::now(),
         }
     }
 
     /// Whether this state describes the download of `total_size` bytes in `chunk_size`
-    /// chunks of the remote file `remote`, so that its completed chunks can be trusted.
-    pub fn matches(&self, total_size: u64, chunk_size: u64, remote: &RemoteIdentity) -> bool {
+    /// chunks of the remote file `remote`, served from `origin`, so that its completed chunks
+    /// can be trusted.
+    ///
+    /// On the same server, `ETag` and `Last-Modified` must not have changed. On another server
+    /// (a mirror of the same file), the same size and `Last-Modified` suffice: see
+    /// [`DownloadState::adopt`].
+    pub fn matches(
+        &self,
+        total_size: u64,
+        chunk_size: u64,
+        remote: &RemoteIdentity,
+        origin: &str,
+    ) -> bool {
+        let same_file = match self.origin.as_deref() {
+            Some(saved) if saved != origin => self.remote.same_file_elsewhere(remote),
+            _ => self.remote == *remote,
+        };
         self.version == STATE_VERSION
             && self.total_size == total_size
             && self.chunk_size == chunk_size
             && self.chunks_completed.len() as u64 == total_size.div_ceil(chunk_size)
-            && self.remote == *remote
+            && same_file
+    }
+
+    /// Makes a state that [`DownloadState::matches`] accepted describe the server it now
+    /// continues from. Returns whether that server is another one than the state's: the
+    /// chunk requests must then carry this server's validator in `If-Range`, not the
+    /// previous one's, which it would not recognize.
+    pub fn adopt(&mut self, remote: &RemoteIdentity, origin: &str) -> bool {
+        let moved = self.origin.as_deref().is_some_and(|saved| saved != origin);
+        self.remote = remote.clone();
+        self.origin = Some(origin.to_string());
+        moved
     }
 
     /// Number of bytes in the chunks marked as done.

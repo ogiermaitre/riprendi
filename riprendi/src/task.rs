@@ -11,6 +11,7 @@ use tokio::sync::Semaphore;
 
 use crate::naming::file_name_from_url;
 use crate::progress::Progress;
+use crate::retry::{HttpStatusError, VerificationFailed};
 use crate::state::{DownloadState, RemoteIdentity};
 use crate::verifier::{LengthVerifier, Verifier, VerifyOutcome};
 
@@ -297,6 +298,12 @@ pub(crate) struct ResumeTracker {
     pub discarded_state: Option<String>,
     /// A state written or taken over by this session exists: loading it is a retry.
     pub state_owned: bool,
+    /// The most bytes the state has marked as done during this call.
+    pub high_water: u64,
+    /// The current attempt raised `high_water`: its failure does not count against the
+    /// retries in a row. `high_water` only goes back to 0 when a complete file fails its
+    /// checks and is downloaded again, which happens once: a download that keeps failing ends.
+    pub progressed: bool,
 }
 
 pub struct DownloadTask {
@@ -355,17 +362,32 @@ impl DownloadTask {
         let start_time = std::time::Instant::now();
         let url = self.job.url.clone();
 
-        // 1. HEAD request: size, range support and identity of the remote file.
-        let head_resp = self
-            .client
-            .head(&url)
-            .send()
-            .await
-            .context("Failed HEAD request")?;
-        // An error status on HEAD is not fatal: some servers refuse HEAD (405) but serve GET.
-        // Its headers describe the error page, not the file, so they are ignored and the
+        // 1. HEAD request: size, range support and identity of the remote file. It counts
+        // against the connection limit like any other request: a batch of many files must not
+        // open a connection per file at once.
+        let head_resp = {
+            let _permit = self.global_semaphore.acquire().await?;
+            self.client
+                .head(&url)
+                .send()
+                .await
+                .context("Failed HEAD request")?
+        };
+        // A transient error (408, 429, 5xx) fails the attempt, to be retried: falling back to
+        // a single GET would give up the resume of a large file for a passing overload.
+        let head_status = head_resp.status();
+        if head_status.is_server_error()
+            || head_status == StatusCode::REQUEST_TIMEOUT
+            || head_status == StatusCode::TOO_MANY_REQUESTS
+        {
+            return Err(
+                HttpStatusError::new("HEAD request", head_status, head_resp.headers()).into(),
+            );
+        }
+        // Another error status on HEAD is not fatal: some servers refuse HEAD (405) but serve
+        // GET. Its headers describe the error page, not the file, so they are ignored and the
         // download falls back to a single GET, whose status decides.
-        let head_ok = head_resp.status().is_success();
+        let head_ok = head_status.is_success();
 
         let content_length = head_resp
             .headers()
@@ -485,7 +507,8 @@ impl DownloadTask {
                     }
 
                     // 1. Create & Save Initial State
-                    let mut state = DownloadState::new(len, self.chunk_size, remote.clone());
+                    let mut state =
+                        DownloadState::new(len, self.chunk_size, remote.clone(), self.origin());
                     state.save_to_file(&state_path).await?;
                     self.tracker.lock().unwrap().state_owned = true;
 
@@ -536,7 +559,11 @@ impl DownloadTask {
             {
                 // cleanup corrupted file
                 let _ = tokio::fs::remove_file(&output_path).await;
-                anyhow::bail!("Length verification failed: {}", reason);
+                return Err(VerificationFailed {
+                    check: "Length",
+                    reason,
+                }
+                .into());
             }
         }
 
@@ -553,7 +580,11 @@ impl DownloadTask {
                 {
                     // cleanup corrupted file
                     let _ = tokio::fs::remove_file(&output_path).await;
-                    anyhow::bail!("Custom verification failed: {}", reason);
+                    return Err(VerificationFailed {
+                        check: "Custom",
+                        reason,
+                    }
+                    .into());
                 }
             }
             verified = true;
@@ -626,7 +657,9 @@ impl DownloadTask {
             .await
             .context("Failed GET request")?;
         if !response.status().is_success() {
-            anyhow::bail!("GET request failed with status {}", response.status());
+            return Err(
+                HttpStatusError::new("GET request", response.status(), response.headers()).into(),
+            );
         }
         // Created (and truncated) only now that the response is known to be successful.
         let mut file = tokio::fs::File::create(path)
@@ -656,16 +689,25 @@ impl DownloadTask {
         remote: &RemoteIdentity,
         current_file_size: u64,
     ) -> anyhow::Result<Option<DownloadState>> {
+        let origin = self.origin();
         let reason = match DownloadState::load_from_file(state_path).await {
             Ok(None) => return Ok(None),
-            Ok(Some(state)) if !state.matches(total_len, self.chunk_size, remote) => {
+            Ok(Some(state)) if !state.matches(total_len, self.chunk_size, remote, &origin) => {
                 "it does not match this download (size, chunk size or remote file changed)"
                     .to_string()
             }
             Ok(Some(state)) if state.completed_end() > current_file_size => {
                 "the partial file is missing or truncated".to_string()
             }
-            Ok(Some(state)) => return Ok(Some(state)),
+            Ok(Some(mut state)) => {
+                if state.adopt(remote, &origin) {
+                    self.warn(&format!(
+                        "resuming {} from another server (same size and Last-Modified)",
+                        state_path.display()
+                    ));
+                }
+                return Ok(Some(state));
+            }
             Err(e) => format!("it is unreadable ({:#})", e),
         };
         self.warn(&format!(
@@ -680,6 +722,13 @@ impl DownloadTask {
             .get_or_insert(reason);
         tokio::fs::remove_file(state_path).await?;
         Ok(None)
+    }
+
+    /// The origin (scheme, host, port) of the job's URL: which server a state comes from.
+    fn origin(&self) -> String {
+        reqwest::Url::parse(&self.job.url)
+            .map(|url| url.origin().ascii_serialization())
+            .unwrap_or_else(|_| self.job.url.clone())
     }
 
     /// Emits a `WARN` tracing event for this download, with the progress bars hidden while it is
@@ -778,6 +827,7 @@ impl DownloadTask {
             let state_clone = state.clone();
             let state_path_clone = state_path.to_path_buf();
             let if_range = if_range.clone();
+            let tracker = self.tracker.clone();
 
             // Plain futures rather than `tokio::spawn`: when one segment fails, dropping the
             // stream cancels the others, so no detached task keeps writing into the file
@@ -807,7 +857,11 @@ impl DownloadTask {
                 match resp.status() {
                     StatusCode::PARTIAL_CONTENT => {}
                     StatusCode::OK => return Err(RangeIgnored.into()),
-                    status => anyhow::bail!("Chunk download failed with status {}", status),
+                    status => {
+                        return Err(
+                            HttpStatusError::new("Chunk download", status, resp.headers()).into(),
+                        )
+                    }
                 }
 
                 // Each segment opens its own handle, so segments write at their offsets independently.
@@ -859,6 +913,15 @@ impl DownloadTask {
                     if (i as usize) < s.chunks_completed.len() {
                         s.chunks_completed[i as usize] = true;
 
+                        let done = s.completed_bytes();
+                        {
+                            let mut tracker = tracker.lock().unwrap();
+                            if done > tracker.high_water {
+                                tracker.high_water = done;
+                                tracker.progressed = true;
+                            }
+                        }
+
                         if s.last_saved.elapsed() >= save_interval {
                             s.save_to_file(&state_path_clone).await?;
                         }
@@ -873,7 +936,19 @@ impl DownloadTask {
         let mut stream = tasks.buffer_unordered(max_concurrent_tasks);
 
         while let Some(result) = stream.next().await {
-            result?;
+            if let Err(e) = result {
+                // Cancels the other segments, and releases the state lock one of them may hold.
+                drop(stream);
+                // Keep the chunks completed since the last save: the retry resumes from them.
+                if let Err(save_error) = state.lock().await.save_to_file(state_path).await {
+                    self.warn(&format!(
+                        "could not save {}: {:#}",
+                        state_path.display(),
+                        save_error
+                    ));
+                }
+                return Err(e);
+            }
         }
 
         Ok(())

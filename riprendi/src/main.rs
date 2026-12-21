@@ -4,9 +4,11 @@
 //! Supports single and batch downloads with resuming and parallelism.
 
 use clap::{ArgGroup, Parser};
-use riprendi::SessionBuilder;
+use riprendi::{HashVerifier, SessionBuilder};
 use std::io::IsTerminal;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
 
 /// Command-line arguments definition.
 ///
@@ -37,6 +39,10 @@ struct Args {
     #[arg(long, default_value_t = 10)]
     max_connections: usize,
 
+    /// Downloads in progress at once, started in the order given (0: no limit).
+    #[arg(long, default_value_t = 0)]
+    max_concurrent_downloads: usize,
+
     /// Chunk size in bytes for segmented downloads.
     /// Defaults to 5MB.
     #[arg(long, default_value_t = 5242880)] // 5MB
@@ -57,6 +63,39 @@ struct Args {
     /// Force download, overwriting existing files and ignoring resume state.
     #[arg(short, long, default_value_t = false)]
     force: bool,
+
+    /// Retries in a row before a download is reported as failed. An attempt that makes
+    /// progress resets the count; permanent errors (404, 410, ...) are not retried.
+    #[arg(long, default_value_t = 5)]
+    retries: u32,
+
+    /// Seconds to wait before the first retry; doubled at each further failure in a row.
+    #[arg(long, default_value_t = 10.0, value_parser = parse_seconds)]
+    retry_wait: f64,
+
+    /// Longest wait between two attempts, in seconds (server's Retry-After included).
+    #[arg(long, default_value_t = 300.0, value_parser = parse_seconds)]
+    max_retry_wait: f64,
+
+    /// Seconds allowed to open a connection (DNS, TCP, TLS).
+    #[arg(long, default_value_t = 30.0, value_parser = parse_seconds)]
+    connect_timeout: f64,
+
+    /// Seconds a request may wait for data before the attempt fails (a stalled connection).
+    #[arg(long, default_value_t = 60.0, value_parser = parse_seconds)]
+    read_timeout: f64,
+
+    /// Expected hash of the file, as algorithm:hex (md5, sha1 or sha256). Only with a single URL.
+    #[arg(long)]
+    hash: Option<String>,
+}
+
+/// A number of seconds, finite and not negative.
+fn parse_seconds(value: &str) -> Result<f64, String> {
+    let seconds: f64 = value.parse().map_err(|e| format!("{e}"))?;
+    Duration::try_from_secs_f64(seconds)
+        .map(|_| seconds)
+        .map_err(|_| format!("{value} is not a number of seconds >= 0"))
 }
 
 #[tokio::main]
@@ -83,16 +122,28 @@ async fn main() -> anyhow::Result<()> {
         anyhow::bail!("Cannot use --output with --input-file (batch mode).");
     }
 
+    // `--hash` describes one file.
+    if args.hash.is_some() && (args.urls.len() != 1 || args.input_file.is_some()) {
+        anyhow::bail!("--hash needs a single URL.");
+    }
+    let hash = args.hash.as_deref().map(HashVerifier::parse).transpose()?;
+
     // Initialize Session
     // This builder constructs the http client and semaphore.
     let session = SessionBuilder::new()
         .global_max_connections(args.max_connections)
+        .max_concurrent_downloads(args.max_concurrent_downloads)
         .chunk_size(args.chunk_size)
         // Enable progress bars and summary for CLI usage
         .show_progress(!args.hide_progress)
         .show_summary(args.verbose)
         .verify_formats(args.verify)
         .force_download(args.force)
+        .retries(args.retries)
+        .retry_wait(Duration::from_secs_f64(args.retry_wait))
+        .max_retry_wait(Duration::from_secs_f64(args.max_retry_wait))
+        .connect_timeout(Duration::from_secs_f64(args.connect_timeout))
+        .read_timeout(Duration::from_secs_f64(args.read_timeout))
         .build()?;
 
     println!("Session initialized successfully.");
@@ -129,7 +180,14 @@ async fn main() -> anyhow::Result<()> {
 
     println!("Starting {} download(s)...", jobs.len());
     let start_time = std::time::Instant::now();
-    let results = session.download_all(jobs.clone()).await;
+    let mut download_jobs: Vec<_> = jobs
+        .iter()
+        .map(|(url, path)| session.job(url.clone(), path.clone()))
+        .collect();
+    if let Some(hash) = hash {
+        download_jobs[0].verifiers.insert(0, Arc::new(hash));
+    }
+    let results = session.execute_all(download_jobs).await;
     let total_duration = start_time.elapsed();
 
     // Process results
@@ -177,7 +235,7 @@ async fn main() -> anyhow::Result<()> {
     println!("Duration:       {:.2?}", total_duration);
     println!("Success:        {}", success_count);
     println!("Failed:         {}", fail_count);
-    if args.verify {
+    if args.verify || args.hash.is_some() {
         println!("Verified:       {}", verified_count);
     }
 

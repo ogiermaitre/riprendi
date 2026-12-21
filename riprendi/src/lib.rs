@@ -50,6 +50,7 @@ struct ReadmeDoctests;
 
 mod naming;
 mod progress;
+mod retry;
 mod session;
 mod state;
 mod task;
@@ -61,4 +62,6 @@ pub use progress::Progress;
 pub use session::{Session, SessionBuilder, SessionLog, DEFAULT_USER_AGENT};
 // DownloadTask is internal engine, not for public use.
 pub use task::{DownloadJob, DownloadJobBuilder, DownloadStatus, DownloadSummary};
-pub use verifier::{Bz2Verifier, GzVerifier, LengthVerifier, Verifier, VerifyOutcome};
+pub use verifier::{
+    Bz2Verifier, GzVerifier, HashAlgorithm, HashVerifier, LengthVerifier, Verifier, VerifyOutcome,
+};

@@ -46,3 +46,15 @@ fn test_zero_max_connections_is_rejected() {
         .unwrap();
     assert!(err.to_string().contains("global_max_connections"), "{err}");
 }
+
+/// The futures of a download must be `Send`, so that callers can `tokio::spawn` them (the
+/// Python bindings do). A `std::sync` guard held across an `.await` breaks this.
+#[test]
+fn test_download_futures_are_send() {
+    fn assert_send<T: Send>(_: &T) {}
+    let session = SessionBuilder::new().build().unwrap();
+    let download = session.download("http://localhost/x".to_string(), None);
+    assert_send(&download);
+    let all = session.execute_all(vec![session.job("http://localhost/y", None)]);
+    assert_send(&all);
+}

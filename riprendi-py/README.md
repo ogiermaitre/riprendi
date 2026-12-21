@@ -4,7 +4,7 @@ Python bindings for [riprendi](https://github.com/ogiermaitre/riprendi): resumab
 
 See the [riprendi README](https://github.com/ogiermaitre/riprendi/blob/main/riprendi/README.md#how-it-works) for how downloads are resumed, skipped and checked: the behaviour is the same from Python.
 
-The Python API covers part of the Rust one: it downloads URLs to a path or to a file name taken from the URL, and checks `.gz` and `.bz2` files with `verify_formats`. It has no jobs with an output directory and no custom verifiers: use the Rust library for those.
+The Python API covers part of the Rust one: it downloads URLs to a path or to a file name taken from the URL, checks each file against an expected hash (`hash="md5:<hex>"`), and checks `.gz` and `.bz2` files with `verify_formats`. It has no jobs with an output directory and no custom verifiers: use the Rust library for those.
 
 ## Installation
 
@@ -31,7 +31,11 @@ async def main():
         verify_formats=True,  # decode .gz and .bz2 files after download
     )
 
-    summary = await session.download("https://example.com/huge-file.gz", output_path="data.gz")
+    summary = await session.download(
+        "https://example.com/huge-file.gz",
+        output_path="data.gz",
+        hash="md5:5d41402abc4b2a76b9719d911017c592",  # optional: the published checksum
+    )
     if summary.status == DownloadStatus.Failed:
         print(f"failed: {summary.error}")
     else:
@@ -41,6 +45,7 @@ async def main():
     summaries = await session.download_all([
         ("https://example.com/a.bz2", None),  # file name taken from the URL
         ("https://example.com/b.bz2", "b-copy.bz2"),
+        ("https://example.com/c.bz2", None, "sha256:2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"),
     ])
 
     # Or one summary at a time, as each download ends
@@ -58,22 +63,29 @@ asyncio.run(main())
 |-----------|-------------|---------|
 | `user_agent` | `User-Agent` header. Some servers (Wikimedia) require a contact address in it. | `riprendi/<version>` |
 | `global_max_connections` | Maximum number of concurrent connections, across all downloads. | 10 |
+| `max_concurrent_downloads` | Downloads of a batch in progress at once, started in the order of the batch; 0 for no limit. Without a limit, all the files progress together and none is complete before the end. | 0 |
 | `chunk_size` | Chunk size in bytes for segmented downloads. | 5242880 (5 MiB) |
 | `save_state_interval` | Minimum seconds between two saves of the resume state. | 60 |
 | `follow_redirects` | Follow HTTP redirects. | `True` |
 | `show_progress` | Show progress bars on the terminal. | `False` |
 | `show_summary` | Print a summary for each download. | `False` |
 | `verify_formats` | Decode `.gz` and `.bz2` files after download to check their content. | `False` |
-| `retries` | Retries after a failed attempt. | 2 |
+| `retries` | Retries in a row before a download is reported as failed. An attempt that adds completed chunks resets the count. | 5 |
+| `retry_wait` | Seconds before the first retry, doubled at each further failure in a row. | 10.0 |
+| `max_retry_wait` | Longest wait between two attempts, in seconds, the server's `Retry-After` included. | 300.0 |
+| `connect_timeout` | Seconds allowed to open a connection (DNS, TCP, TLS). | 30.0 |
+| `read_timeout` | Seconds a request may wait for data (headers, or between two reads of the body) before the attempt fails. No limit on the total duration. | 60.0 |
 | `force_download` | Download again, ignoring existing files and saved states (status `Forced`). | `False` |
+
+`hash` (in `download`, or as a third element of a job) is `algorithm:hex` with `md5`, `sha1` or `sha256`. A file that does not match is deleted and downloaded again once; if it still does not match, the download fails. A malformed hash raises `ValueError` before anything is downloaded.
 
 In `download_all` and `download_stream`, two jobs that would write to the same file are not run together: the first one runs, the later ones get the status `Failed`.
 
-A download that fails after its retries does not raise: its summary has the status `DownloadStatus.Failed` and the reason in `error`. `RuntimeError` is raised only for errors outside the download itself.
+A download that fails after its retries does not raise: its summary has the status `DownloadStatus.Failed` and the reason in `error`. `RuntimeError` is raised only for errors outside the download itself. A permanent error (404, 410, other 4xx except 408 and 429) fails at once, without retries: a caller can then try another mirror.
 
 ## Warnings
 
-Warnings (a saved state discarded, a server that ignores `Range`, a failed `HEAD` request) go to the standard `logging` module, under the `riprendi` logger (`riprendi.task`, ...), at the `WARNING` level. With no logging configuration, Python prints them on stderr. To silence them:
+Warnings (a failed attempt and the wait before the next one, a saved state discarded, a server that ignores `Range`, a failed `HEAD` request) go to the standard `logging` module, under the `riprendi` logger (`riprendi.task`, ...), at the `WARNING` level. With no logging configuration, Python prints them on stderr. To silence them:
 
 ```python
 import logging

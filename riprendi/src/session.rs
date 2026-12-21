@@ -10,6 +10,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::Semaphore;
 
 use crate::naming::file_name_from_url;
+use crate::retry::{http_status_error, is_verification_failure, RetryPolicy};
 
 /// User-Agent sent when none is configured: `riprendi/<version>`.
 pub const DEFAULT_USER_AGENT: &str = concat!("riprendi/", env!("CARGO_PKG_VERSION"));
@@ -24,6 +25,9 @@ pub struct Session {
     pub(crate) client: reqwest::Client,
     /// Global semaphore to limit concurrent TCP connections across all tasks.
     pub(crate) global_semaphore: Arc<Semaphore>,
+    /// Limits the downloads in progress at once, if set (see
+    /// [`SessionBuilder::max_concurrent_downloads`]).
+    pub(crate) download_slots: Option<Arc<Semaphore>>,
     /// Minimum time between two saves of the state file (see [`SessionBuilder::save_state_interval`]).
     pub(crate) save_state_interval: Duration,
 
@@ -39,8 +43,10 @@ pub struct Session {
     pub(crate) global_max_connections: usize,
     /// Whether to automatically verify known formats (e.g. gzip) after download.
     pub(crate) verify_formats: bool,
-    /// Maximum number of retries per job.
+    /// Maximum number of retries in a row without progress, per job.
     pub(crate) retries: u32,
+    /// Waits between attempts.
+    pub(crate) retry_policy: RetryPolicy,
     /// Whether to force download (overwrite existing files and ignore state).
     pub(crate) force_download: bool,
 }
@@ -49,6 +55,7 @@ pub struct Session {
 pub struct SessionBuilder {
     user_agent: String,
     global_max_connections: usize,
+    max_concurrent_downloads: usize,
     chunk_size: u64,
     save_state_interval: Duration,
     follow_redirects: bool,
@@ -56,6 +63,10 @@ pub struct SessionBuilder {
     show_summary: bool,
     verify_formats: bool,
     retries: u32,
+    retry_wait: Duration,
+    max_retry_wait: Duration,
+    connect_timeout: Duration,
+    read_timeout: Duration,
     force_download: bool,
 }
 
@@ -64,13 +75,18 @@ impl Default for SessionBuilder {
         Self {
             user_agent: DEFAULT_USER_AGENT.to_string(),
             global_max_connections: 10,
+            max_concurrent_downloads: 0,
             chunk_size: 1024 * 1024 * 5, // 5MB default
             save_state_interval: Duration::from_secs(60),
             follow_redirects: true,
             show_progress: false,
             show_summary: false,
             verify_formats: false,
-            retries: 2,
+            retries: 5,
+            retry_wait: Duration::from_secs(10),
+            max_retry_wait: Duration::from_secs(300),
+            connect_timeout: Duration::from_secs(30),
+            read_timeout: Duration::from_secs(60),
             force_download: false,
         }
     }
@@ -81,10 +97,12 @@ impl SessionBuilder {
     ///
     /// # Defaults
     /// - `global_max_connections`: 10
+    /// - `max_concurrent_downloads`: 0 (no limit)
     /// - `chunk_size`: 5MB
     /// - `follow_redirects`: true
     /// - `show_progress`: false
-    /// - `retries`: 2
+    /// - `retries`: 5, `retry_wait`: 10 s, `max_retry_wait`: 300 s
+    /// - `connect_timeout`: 30 s, `read_timeout`: 60 s
     /// - `force_download`: false
     pub fn new() -> Self {
         Self::default()
@@ -101,6 +119,18 @@ impl SessionBuilder {
     /// This semaphore is shared across all downloads initiated by the session.
     pub fn global_max_connections(mut self, max: usize) -> Self {
         self.global_max_connections = max;
+        self
+    }
+
+    /// Set how many downloads of a batch may be in progress at once (0, the default: no limit).
+    ///
+    /// Without a limit, every download of a batch starts at once and they share the
+    /// connections: all the files progress together, and none is complete before the end of
+    /// the batch. With a limit, downloads start in the order of the batch and the first ones
+    /// complete first; an interruption leaves at most this many partial files. A download
+    /// keeps its place while it waits between two attempts.
+    pub fn max_concurrent_downloads(mut self, max: usize) -> Self {
+        self.max_concurrent_downloads = max;
         self
     }
 
@@ -144,9 +174,43 @@ impl SessionBuilder {
         self
     }
 
-    /// Set the maximum number of retries for failed downloads.
+    /// Set how many times in a row a failed download is retried before it is reported as
+    /// failed (default 5).
+    ///
+    /// An attempt that adds completed chunks to the saved state resets the count: a long
+    /// download over a flaky connection fails only when it stops making progress. Permanent
+    /// errors (404, 410 and other 4xx except 408 and 429) are not retried.
     pub fn retries(mut self, retries: u32) -> Self {
         self.retries = retries;
+        self
+    }
+
+    /// Set the wait before the first retry (default 10 s). It doubles at each further failure
+    /// in a row, up to [`SessionBuilder::max_retry_wait`]. A server's `Retry-After` (on 429 or
+    /// 503) lengthens the wait.
+    pub fn retry_wait(mut self, wait: Duration) -> Self {
+        self.retry_wait = wait;
+        self
+    }
+
+    /// Set the longest wait between two attempts (default 300 s), `Retry-After` included.
+    pub fn max_retry_wait(mut self, wait: Duration) -> Self {
+        self.max_retry_wait = wait;
+        self
+    }
+
+    /// Set the time allowed to open a connection: DNS, TCP and TLS (default 30 s).
+    pub fn connect_timeout(mut self, timeout: Duration) -> Self {
+        self.connect_timeout = timeout;
+        self
+    }
+
+    /// Set how long a request may wait for data, for the response headers or between two
+    /// reads of the body (default 60 s). A stalled connection then fails the attempt, which is
+    /// retried. There is no limit on the total duration of a request: a large file may take
+    /// hours.
+    pub fn read_timeout(mut self, timeout: Duration) -> Self {
+        self.read_timeout = timeout;
         self
     }
 
@@ -176,11 +240,15 @@ impl SessionBuilder {
         let client = reqwest::Client::builder()
             .user_agent(self.user_agent)
             .redirect(policy)
+            .connect_timeout(self.connect_timeout)
+            .read_timeout(self.read_timeout)
             .build()?;
 
         Ok(Session {
             client,
             global_semaphore: Arc::new(Semaphore::new(self.global_max_connections)),
+            download_slots: (self.max_concurrent_downloads > 0)
+                .then(|| Arc::new(Semaphore::new(self.max_concurrent_downloads))),
             global_max_connections: self.global_max_connections,
             save_state_interval: self.save_state_interval,
 
@@ -194,6 +262,10 @@ impl SessionBuilder {
             },
             verify_formats: self.verify_formats,
             retries: self.retries,
+            retry_policy: RetryPolicy {
+                retry_wait: self.retry_wait,
+                max_retry_wait: self.max_retry_wait,
+            },
             force_download: self.force_download,
         })
     }
@@ -237,8 +309,21 @@ impl Session {
             None
         };
 
+        // All retries of this call, for the summary.
         let mut attempts = 0;
+        // Failures since the last attempt that made progress: this is what `retries` bounds.
+        let mut failures_in_a_row = 0;
+        // Files that failed their checks: downloaded again once, not more.
+        let mut verification_failures = 0;
         let max_retries = self.retries;
+        // Held until the download ends, waits between attempts included: a download that
+        // fails for a while keeps its place instead of going behind the rest of the batch
+        // with its partial file. Taken before the clock starts: waiting for a place is not
+        // download time.
+        let _slot = match &self.download_slots {
+            Some(slots) => Some(slots.acquire().await.expect("semaphore never closed")),
+            None => None,
+        };
         // Measured across all attempts, so a failure summary reports the time actually spent.
         let start_time = std::time::Instant::now();
         // Shared by the attempts, so that a retry is not taken for a resume from a previous run.
@@ -272,12 +357,43 @@ impl Session {
                     return Ok(summary);
                 }
                 Err(e) => {
-                    if attempts < max_retries {
-                        attempts += 1;
-                        // Reset progress bar message if it exists
-                        if let Some(p) = &pb {
-                            p.set_message(format!("Retry {}/{}...", attempts, max_retries));
+                    let status_error = http_status_error(&e);
+                    let permanent = status_error.is_some_and(|s| s.is_permanent());
+                    let retry_after = status_error.and_then(|s| s.retry_after);
+                    let progressed = std::mem::take(&mut tracker.lock().unwrap().progressed);
+                    let give_up = if is_verification_failure(&e) {
+                        // A complete download that fails its checks is not progress. The file
+                        // was deleted and is downloaded again from zero: the chunks of that
+                        // new download count as progress (`verification_failures` bounds it).
+                        tracker.lock().unwrap().high_water = 0;
+                        verification_failures += 1;
+                        verification_failures > 1
+                    } else {
+                        if progressed {
+                            failures_in_a_row = 0;
                         }
+                        permanent
+                    };
+                    if !give_up && failures_in_a_row < max_retries {
+                        attempts += 1;
+                        failures_in_a_row += 1;
+                        let delay = self.retry_policy.delay(failures_in_a_row, retry_after);
+                        let message = format!(
+                            "attempt failed ({:#}): retry {}/{} in {:.0?}",
+                            e, failures_in_a_row, max_retries, delay
+                        );
+                        let warn = || tracing::warn!(url = %job.url, "{}", message);
+                        match &pb {
+                            Some(p) => {
+                                p.suspend(warn);
+                                p.set_message(format!(
+                                    "Retry {}/{} in {:.0?}...",
+                                    failures_in_a_row, max_retries, delay
+                                ));
+                            }
+                            None => warn(),
+                        }
+                        tokio::time::sleep(delay).await;
                         continue;
                     } else {
                         // Max retries reached. Return Failed summary.
@@ -389,11 +505,16 @@ impl Session {
         url: String,
         output_path: Option<PathBuf>,
     ) -> anyhow::Result<DownloadSummary> {
-        self.execute(self.default_job(url, output_path)).await
+        self.execute(self.job(url, output_path)).await
     }
 
-    /// The job [`Session::download`] runs: the session's format verifiers, chosen by file name.
-    fn default_job(&self, url: String, output_path: Option<PathBuf>) -> DownloadJob {
+    /// The job [`Session::download`] runs: the URL, the output path, and the session's format
+    /// verifiers chosen by file name. Add verifiers to it (such as a [`HashVerifier`]) before
+    /// passing it to [`Session::execute`].
+    ///
+    /// [`HashVerifier`]: crate::HashVerifier
+    pub fn job(&self, url: impl Into<String>, output_path: Option<PathBuf>) -> DownloadJob {
+        let url = url.into();
         let mut verifiers: Vec<Arc<dyn Verifier>> = Vec::new();
 
         if self.verify_formats {
@@ -426,7 +547,7 @@ impl Session {
     ) -> Vec<anyhow::Result<DownloadSummary>> {
         let jobs = jobs
             .into_iter()
-            .map(|(url, path)| self.default_job(url, path))
+            .map(|(url, path)| self.job(url, path))
             .collect();
         self.execute_all(jobs).await
     }
@@ -439,7 +560,7 @@ impl Session {
     ) -> impl Stream<Item = anyhow::Result<DownloadSummary>> + '_ {
         let jobs = jobs
             .into_iter()
-            .map(|(url, path)| self.default_job(url, path))
+            .map(|(url, path)| self.job(url, path))
             .collect();
         self.execute_stream(jobs)
     }

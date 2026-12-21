@@ -480,6 +480,7 @@ async fn test_retry_within_a_session_is_not_a_resume() {
     let session = SessionBuilder::new()
         .chunk_size(10)
         .retries(1)
+        .retry_wait(Duration::ZERO)
         // Save after every chunk, so the retry finds chunks marked as done.
         .save_state_interval(Duration::ZERO)
         .build()
@@ -520,4 +521,176 @@ fn test_speed_counts_only_downloaded_bytes_and_old_json_still_reads() {
     assert_eq!(parsed.resumed_bytes, 0);
     assert_eq!(parsed.discarded_state, None);
     assert_eq!(parsed.url, "");
+}
+
+/// Starts a download from `first`, which fails on the third chunk (the first two are saved),
+/// then runs it again from `second`, another server, and returns that second summary.
+async fn fail_on_first_then_download_from(
+    first: &MockServer,
+    second: &MockServer,
+    output: &Path,
+) -> DownloadSummary {
+    let session = |retries| {
+        SessionBuilder::new()
+            .chunk_size(10)
+            .global_max_connections(1)
+            .retries(retries)
+            .save_state_interval(Duration::from_secs(3600))
+            .build()
+            .unwrap()
+    };
+    let failed = session(0)
+        .download(
+            format!("{}{}", first.uri(), ROUTE),
+            Some(output.to_path_buf()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(failed.status, DownloadStatus::Failed);
+    assert!(state_path(output).exists());
+    session(0)
+        .download(
+            format!("{}{}", second.uri(), ROUTE),
+            Some(output.to_path_buf()),
+        )
+        .await
+        .unwrap()
+}
+
+/// Mounts the file on `mock` with a 500 on its third chunk.
+async fn mount_failing_third_chunk(mock: &MockServer, server: FileServer) {
+    Mock::given(method("GET"))
+        .and(path(ROUTE))
+        .and(header("range", "bytes=20-29"))
+        .respond_with(ResponseTemplate::new(500))
+        .with_priority(1)
+        .mount(mock)
+        .await;
+    mount(mock, server).await;
+}
+
+#[tokio::test]
+async fn test_resume_on_a_mirror_with_the_same_last_modified() {
+    // The same file on two servers: one sends an ETag, the other none, as dumps.wikimedia.org
+    // and its mirrors do. Same size and Last-Modified: the second resumes the first's chunks,
+    // with its own validator in If-Range (the file server answers 200 to a foreign one).
+    let first = MockServer::start().await;
+    mount_failing_third_chunk(
+        &first,
+        FileServer {
+            body: BODY,
+            etag: Some("\"6b105896-2d\""),
+            last_modified: Some(LAST_MODIFIED),
+        },
+    )
+    .await;
+    let second = MockServer::start().await;
+    mount(
+        &second,
+        FileServer {
+            body: BODY,
+            etag: None,
+            last_modified: Some(LAST_MODIFIED),
+        },
+    )
+    .await;
+    let dir = temp_dir("mirror_same_time").await;
+    let output = dir.join("file.bin");
+
+    let summary = fail_on_first_then_download_from(&first, &second, &output).await;
+
+    assert_eq!(
+        summary.status,
+        DownloadStatus::Resumed,
+        "{:?}",
+        summary.error
+    );
+    assert_eq!(summary.resumed_bytes, 20);
+    assert_eq!(tokio::fs::read(&output).await.unwrap(), BODY);
+    assert!(!state_path(&output).exists());
+    let requested: Vec<String> = second
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter_map(|r| {
+            r.headers
+                .get("range")
+                .map(|v| v.to_str().unwrap().to_string())
+        })
+        .collect();
+    assert!(
+        !requested.contains(&"bytes=0-9".to_string()),
+        "{requested:?}"
+    );
+    assert!(
+        !requested.contains(&"bytes=10-19".to_string()),
+        "{requested:?}"
+    );
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+}
+
+#[tokio::test]
+async fn test_no_resume_on_a_mirror_with_another_last_modified() {
+    let first = MockServer::start().await;
+    mount_failing_third_chunk(
+        &first,
+        FileServer {
+            body: BODY,
+            etag: None,
+            last_modified: Some(LAST_MODIFIED),
+        },
+    )
+    .await;
+    let second = MockServer::start().await;
+    mount(
+        &second,
+        FileServer {
+            body: BODY_V2,
+            etag: None,
+            last_modified: Some("Thu, 22 Oct 2015 07:28:00 GMT"),
+        },
+    )
+    .await;
+    let dir = temp_dir("mirror_other_time").await;
+    let output = dir.join("file.bin");
+
+    let summary = fail_on_first_then_download_from(&first, &second, &output).await;
+
+    assert_downloaded(&summary, &output, BODY_V2).await;
+    assert_discarded(&summary, "does not match");
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+}
+
+#[tokio::test]
+async fn test_no_resume_on_a_mirror_without_last_modified() {
+    let first = MockServer::start().await;
+    mount_failing_third_chunk(
+        &first,
+        FileServer {
+            body: BODY,
+            etag: Some("\"v1\""),
+            last_modified: None,
+        },
+    )
+    .await;
+    let second = MockServer::start().await;
+    mount(
+        &second,
+        FileServer {
+            body: BODY_V2,
+            etag: Some("\"v1\""),
+            last_modified: None,
+        },
+    )
+    .await;
+    let dir = temp_dir("mirror_no_time").await;
+    let output = dir.join("file.bin");
+
+    // Even an identical ETag says nothing on another server.
+    let summary = fail_on_first_then_download_from(&first, &second, &output).await;
+
+    assert_downloaded(&summary, &output, BODY_V2).await;
+    assert_discarded(&summary, "does not match");
+    let _ = tokio::fs::remove_dir_all(&dir).await;
 }

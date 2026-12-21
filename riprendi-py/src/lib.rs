@@ -1,7 +1,7 @@
 use futures::stream::StreamExt;
 use pyo3::prelude::*;
 use riprendi_core::SessionBuilder;
-use riprendi_core::{DownloadStatus, DownloadSummary};
+use riprendi_core::{DownloadJob, DownloadStatus, DownloadSummary, HashVerifier};
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -119,6 +119,52 @@ pub struct PySession {
     inner: Arc<riprendi_core::Session>,
 }
 
+/// One job of `download_all` / `download_stream`: `(url, output_path)` or
+/// `(url, output_path, hash)`.
+#[derive(FromPyObject)]
+enum JobArg {
+    WithHash(String, Option<String>, Option<String>),
+    Plain(String, Option<String>),
+}
+
+/// A Python number of seconds as a `Duration`; ValueError if negative or not finite.
+fn seconds(name: &str, value: f64) -> PyResult<Duration> {
+    Duration::try_from_secs_f64(value).map_err(|_| {
+        PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
+            "{name} must be a finite number of seconds >= 0, got {value}"
+        ))
+    })
+}
+
+impl PySession {
+    /// The session's job for `url`, with a [`HashVerifier`] first when `hash` is given;
+    /// ValueError for a malformed hash, before anything is downloaded.
+    fn job(
+        &self,
+        url: String,
+        output_path: Option<String>,
+        hash: Option<String>,
+    ) -> PyResult<DownloadJob> {
+        let mut job = self.inner.job(url, output_path.map(PathBuf::from));
+        if let Some(hash) = hash {
+            let verifier = HashVerifier::parse(&hash)
+                .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(format!("{e:#}")))?;
+            // Before the format verifiers: it is faster, and decisive.
+            job.verifiers.insert(0, Arc::new(verifier));
+        }
+        Ok(job)
+    }
+
+    fn jobs(&self, jobs: Vec<JobArg>) -> PyResult<Vec<DownloadJob>> {
+        jobs.into_iter()
+            .map(|job| match job {
+                JobArg::WithHash(url, path, hash) => self.job(url, path, hash),
+                JobArg::Plain(url, path) => self.job(url, path, None),
+            })
+            .collect()
+    }
+}
+
 #[pymethods]
 impl PySession {
     #[new]
@@ -131,8 +177,13 @@ impl PySession {
         show_progress=false,
         show_summary=false,
         verify_formats=false,
-        retries=2,
-        force_download=false
+        retries=5,
+        force_download=false,
+        retry_wait=10.0,
+        max_retry_wait=300.0,
+        connect_timeout=30.0,
+        read_timeout=60.0,
+        max_concurrent_downloads=0
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -146,6 +197,11 @@ impl PySession {
         verify_formats: bool,
         retries: u32,
         force_download: bool,
+        retry_wait: f64,
+        max_retry_wait: f64,
+        connect_timeout: f64,
+        read_timeout: f64,
+        max_concurrent_downloads: usize,
     ) -> PyResult<Self> {
         let session = SessionBuilder::new()
             .user_agent(user_agent)
@@ -158,6 +214,11 @@ impl PySession {
             .verify_formats(verify_formats)
             .retries(retries)
             .force_download(force_download)
+            .retry_wait(seconds("retry_wait", retry_wait)?)
+            .max_retry_wait(seconds("max_retry_wait", max_retry_wait)?)
+            .connect_timeout(seconds("connect_timeout", connect_timeout)?)
+            .read_timeout(seconds("read_timeout", read_timeout)?)
+            .max_concurrent_downloads(max_concurrent_downloads)
             .build()
             .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))?;
 
@@ -166,21 +227,18 @@ impl PySession {
         })
     }
 
-    #[pyo3(signature = (url, output_path=None))]
+    #[pyo3(signature = (url, output_path=None, hash=None))]
     async fn download(
         &self,
         url: String,
         output_path: Option<String>,
+        hash: Option<String>,
     ) -> PyResult<PyDownloadSummary> {
         let session = self.inner.clone();
-        let path = output_path.map(PathBuf::from);
+        let job = self.job(url, output_path, hash)?;
 
-        // Spawn on Tokio runtime
-        let handle = runtime().spawn(async move { session.download(url, path).await });
-
-        // Wait for the spawned task to complete
-        // Since we are in an async fn controlled by pyo3, awaiting the JoinHandle
-        // will suspend the Python coroutine until the Tokio task completes.
+        // Run on the Tokio runtime; awaiting the handle suspends the Python coroutine.
+        let handle = runtime().spawn(async move { session.execute(job).await });
         let result = handle
             .await
             .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))?;
@@ -193,20 +251,12 @@ impl PySession {
         }
     }
 
-    async fn download_all(
-        &self,
-        jobs: Vec<(String, Option<String>)>,
-    ) -> PyResult<Vec<PyDownloadSummary>> {
+    async fn download_all(&self, jobs: Vec<JobArg>) -> PyResult<Vec<PyDownloadSummary>> {
         let session = self.inner.clone();
-        let mapped_jobs: Vec<(String, Option<PathBuf>)> = jobs
-            .into_iter()
-            .map(|(url, path)| (url, path.map(PathBuf::from)))
-            .collect();
-        let urls: Vec<String> = mapped_jobs.iter().map(|(url, _)| url.clone()).collect();
+        let jobs = self.jobs(jobs)?;
+        let urls: Vec<String> = jobs.iter().map(|job| job.url.clone()).collect();
 
-        // Spawn on Tokio runtime
-        let handle = runtime().spawn(async move { session.download_all(mapped_jobs).await });
-
+        let handle = runtime().spawn(async move { session.execute_all(jobs).await });
         let results = handle
             .await
             .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))?;
@@ -221,21 +271,15 @@ impl PySession {
             .collect())
     }
 
-    async fn download_stream(
-        &self,
-        jobs: Vec<(String, Option<String>)>,
-    ) -> PyResult<PyDownloadStream> {
+    async fn download_stream(&self, jobs: Vec<JobArg>) -> PyResult<PyDownloadStream> {
         let session = self.inner.clone();
-        let mapped_jobs: Vec<(String, Option<PathBuf>)> = jobs
-            .into_iter()
-            .map(|(url, path)| (url, path.map(PathBuf::from)))
-            .collect();
+        let jobs = self.jobs(jobs)?;
 
         let (tx, rx) = tokio::sync::mpsc::channel(100);
 
         // Spawn on Tokio runtime. The core stream checks that no two jobs write to the same file.
         runtime().spawn(async move {
-            let mut stream = std::pin::pin!(session.download_stream(mapped_jobs));
+            let mut stream = std::pin::pin!(session.execute_stream(jobs));
 
             while let Some(result) = stream.next().await {
                 let summary = match result {

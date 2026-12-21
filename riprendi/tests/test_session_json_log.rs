@@ -77,6 +77,8 @@ async fn test_multiple_jobs_custom_output_bz2_json_log_with_failure() {
     // 2. Setup Session
     let session = SessionBuilder::new()
         .global_max_connections(3)
+        .retries(2)
+        .retry_wait(std::time::Duration::ZERO)
         .build()
         .expect("Failed to build session");
 
@@ -139,7 +141,11 @@ async fn test_multiple_jobs_custom_output_bz2_json_log_with_failure() {
             .contains("Custom verification"),
         "Error message should mention verification failure"
     );
-    assert_eq!(failed_job.retries, 2, "Should have retried max times (2)");
+    // A file that fails its checks is downloaded again once, whatever `retries` allows.
+    assert_eq!(
+        failed_job.retries, 1,
+        "a verification failure is retried once"
+    );
 
     let successful_jobs: Vec<&DownloadSummary> = summaries
         .iter()

@@ -1,7 +1,7 @@
 use async_compression::tokio::write::{BzEncoder, GzipEncoder};
 use riprendi::{
-    Bz2Verifier, DownloadJobBuilder, DownloadStatus, GzVerifier, Progress, SessionBuilder,
-    Verifier, VerifyOutcome,
+    Bz2Verifier, DownloadJobBuilder, DownloadStatus, GzVerifier, HashAlgorithm, HashVerifier,
+    Progress, SessionBuilder, Verifier, VerifyOutcome,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -116,6 +116,7 @@ async fn test_download_dummy_gz_invalid() {
 
     // 2. Setup Session
     let session = SessionBuilder::new()
+        .retry_wait(std::time::Duration::ZERO)
         .build()
         .expect("Failed to build session");
 
@@ -236,4 +237,93 @@ async fn test_trailing_data_is_invalid() {
             "{format}: {outcome:?}"
         );
     }
+}
+
+/// Writes `content` to a fresh file named `name` under the temp dir.
+async fn temp_file(name: &str, content: &[u8]) -> std::path::PathBuf {
+    let path = std::env::temp_dir().join(format!("riprendi_hash_{name}"));
+    tokio::fs::write(&path, content).await.unwrap();
+    path
+}
+
+#[tokio::test]
+async fn test_hash_verifier_known_digests() {
+    let path = temp_file("hello", b"hello").await;
+    for spec in [
+        "md5:5d41402abc4b2a76b9719d911017c592",
+        "MD5:5D41402ABC4B2A76B9719D911017C592",
+        "sha1:aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d",
+        "sha256:2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+    ] {
+        let outcome = HashVerifier::parse(spec)
+            .unwrap()
+            .verify(&path, &Progress::hidden())
+            .await
+            .unwrap();
+        assert_eq!(outcome, VerifyOutcome::Valid, "{spec}");
+    }
+    let outcome = HashVerifier::new(HashAlgorithm::Md5, "00000000000000000000000000000000")
+        .unwrap()
+        .verify(&path, &Progress::hidden())
+        .await
+        .unwrap();
+    match outcome {
+        VerifyOutcome::Invalid(reason) => assert!(
+            reason.contains("md5 mismatch") && reason.contains("5d41402abc4b2a76b9719d911017c592"),
+            "{reason}"
+        ),
+        VerifyOutcome::Valid => panic!("a wrong md5 must not pass"),
+    }
+    let _ = tokio::fs::remove_file(&path).await;
+}
+
+#[test]
+fn test_hash_verifier_rejects_malformed_specs() {
+    for spec in [
+        "5d41402abc4b2a76b9719d911017c592",
+        "md4:5d41402abc4b2a76b9719d911017c592",
+        "md5:5d41402abc4b2a76",
+        "sha1:5d41402abc4b2a76b9719d911017c592",
+        "md5:zz41402abc4b2a76b9719d911017c592",
+    ] {
+        assert!(HashVerifier::parse(spec).is_err(), "{spec}");
+    }
+}
+
+#[tokio::test]
+async fn test_download_with_a_wrong_hash_fails_and_deletes_the_file() {
+    let mock_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/data.bin"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("hello"))
+        .mount(&mock_server)
+        .await;
+    let output = std::env::temp_dir().join("riprendi_hash_download.bin");
+    let session = SessionBuilder::new()
+        .retry_wait(std::time::Duration::ZERO)
+        .build()
+        .unwrap();
+
+    let good = DownloadJobBuilder::new(format!("{}/data.bin", mock_server.uri()))
+        .output_path(output.clone())
+        .add_verifier(Arc::new(
+            HashVerifier::parse("md5:5d41402abc4b2a76b9719d911017c592").unwrap(),
+        ))
+        .build();
+    let summary = session.execute(good).await.unwrap();
+    assert_eq!(summary.status, DownloadStatus::Downloaded);
+    assert!(summary.verified);
+
+    let bad = DownloadJobBuilder::new(format!("{}/data.bin", mock_server.uri()))
+        .output_path(output.clone())
+        .add_verifier(Arc::new(
+            HashVerifier::parse("md5:00000000000000000000000000000000").unwrap(),
+        ))
+        .build();
+    let summary = session.execute(bad).await.unwrap();
+    assert_eq!(summary.status, DownloadStatus::Failed);
+    assert!(summary.error.unwrap().contains("md5 mismatch"));
+    // Downloaded again once, then given up.
+    assert_eq!(summary.retries, 1);
+    assert!(!output.exists());
 }

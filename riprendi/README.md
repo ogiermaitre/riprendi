@@ -7,12 +7,14 @@ riprendi is made for large files that must arrive intact: a download that stops 
 ## How it works
 
 - **Segmented download.** When the server announces the file size and accepts ranges (`Accept-Ranges: bytes`), and the file is larger than one chunk, it is split into chunks (5 MiB by default) downloaded over several connections. Every chunk must come back as `206 Partial Content` with exactly the requested length. If the server sends the whole file instead (it ignores `Range`), riprendi falls back to a single stream. Otherwise the file is downloaded in a single stream.
-- **Resume.** During a segmented download, the chunks already written are recorded in a state file next to the download, `<file>.riprendi` (JSON). Running the same download again resumes from it. The state is only used if it describes the same download: same size, same chunk size, and same remote file (`ETag` and `Last-Modified` from the server). Otherwise it is discarded with a warning and the download starts over. Chunk requests carry `If-Range`, so a file that changes on the server during the download is detected too. The state file is deleted once the download succeeds.
+- **Resume.** During a segmented download, the chunks already written are recorded in a state file next to the download, `<file>.riprendi` (JSON). Running the same download again resumes from it. The state is only used if it describes the same download: same size, same chunk size, and same remote file (`ETag` and `Last-Modified` from the server). When the download continues from another server (a mirror), whose `ETag` cannot be compared, the same size and `Last-Modified` suffice. Otherwise the state is discarded with a warning and the download starts over. Chunk requests carry `If-Range`, so a file that changes on the server during the download is detected too. The state file is deleted once the download succeeds.
 - **Files already present.** Without a state file, an existing file counts as complete when it has the remote size and, if the server sends `Last-Modified`, the same modification time. riprendi gives the files it downloads the server's `Last-Modified` time (like `wget -N`), so the next run recognizes them. A file with the right size but another date is downloaded again.
-- **Checks.** After every download, and for files skipped as already present, the file length must match `Content-Length`. Optional verifiers then decode the content: gzip and bzip2 files are decoded through every stream (files made of several concatenated streams included), so a truncated or corrupt file is detected. A file that fails a check is deleted.
+- **Checks.** After every download, and for files skipped as already present, the file length must match `Content-Length`. Optional verifiers then check the content: a hash (md5, sha1 or sha256) compared with the published one, or gzip and bzip2 files decoded through every stream (files made of several concatenated streams included), so a truncated or corrupt file is detected. A file that fails a check is deleted and downloaded again once; if it fails again, the download fails.
 - **Bytes as served.** No `Accept-Encoding` is sent and nothing is decompressed on the fly: the file on disk is the file on the server.
 - **File names.** Without an explicit output path, the name is the last segment of the URL path, percent-decoded, without the query string (`https://host/data.gz?token=x` gives `data.gz`). A URL with no file name gives `index.html`. In a batch, two downloads that would write to the same file are not run together: the first one runs, the later ones fail.
-- **Failures.** An HTTP error status (`404`, `500`, …) fails the download; when the server refuses the file from the first request, nothing is written to disk. Each download is retried (2 retries by default) before it is reported as failed.
+- **Stalls.** A request fails when no data arrives for 60 s (`read_timeout`), waiting for the response headers or between two reads of the body, and when a connection cannot be opened in 30 s (`connect_timeout`). The total duration of a request is not limited: a large file may take hours. A stall fails the attempt like any other network error, and the attempt is retried.
+- **Failures.** When the server refuses the file from the first request, nothing is written to disk. A permanent error (`404`, `410`, and other `4xx` except `408` and `429`) fails the download at once, without retries, so that the caller can try another mirror. Network errors, stalls, `408`, `429` and `5xx` (on `HEAD` too) are retried, after a wait: 10 s before the first retry, doubled at each further failure in a row, at most 300 s, and at least the server's `Retry-After` within that maximum. A download fails after 5 failures in a row (`retries`); an attempt that adds completed chunks resets the count, so a long download over a flaky connection fails only when it stops making progress. When an attempt fails, the state is saved first: the chunks completed so far are not downloaded again, by the retry or by the next run.
+- **Connections.** `global_max_connections` bounds the requests in flight across all the downloads of a session, `HEAD` requests included. Without `max_concurrent_downloads`, every download of a batch starts at once and they share the connections, so all the files progress together; with it, downloads start in the order of the batch, a few at a time, and the first ones complete first.
 
 ## Command line: `rpd`
 
@@ -52,9 +54,16 @@ At the end, `rpd` prints a summary and lists the downloads that failed, with the
 | `-o`, `--output <PATH>` | Output file (only with a single URL). | Name taken from the URL |
 | `-i`, `--input-file <PATH>` | File listing the URLs to download, one per line. | |
 | `--max-connections <N>` | Maximum number of concurrent connections, across all downloads. | 10 |
+| `--max-concurrent-downloads <N>` | Downloads in progress at once, started in the order given; 0 for no limit. | 0 |
 | `--chunk-size <BYTES>` | Chunk size for segmented downloads. | 5242880 (5 MiB) |
 | `--verify` | Decode `.gz` and `.bz2` files after download to check their content. | Off |
 | `-f`, `--force` | Download again, ignoring existing files and saved states. | Off |
+| `--hash <ALGO:HEX>` | Expected hash of the file (`md5`, `sha1` or `sha256`), only with a single URL. | |
+| `--retries <N>` | Failures in a row before a download is reported as failed. | 5 |
+| `--retry-wait <SECONDS>` | Wait before the first retry, doubled at each further failure in a row. | 10 |
+| `--max-retry-wait <SECONDS>` | Longest wait between two attempts, `Retry-After` included. | 300 |
+| `--connect-timeout <SECONDS>` | Time allowed to open a connection. | 30 |
+| `--read-timeout <SECONDS>` | Time without data before an attempt fails. | 60 |
 | `-v`, `--verbose` | Print a summary for each download. | Off |
 | `--hide-progress` | Hide the progress bars. | Off |
 
@@ -125,6 +134,25 @@ async fn main() -> anyhow::Result<()> {
         let summary = result?;
         println!("{:?} {:?} verified={}", summary.status, summary.file_path, summary.verified);
     }
+    Ok(())
+}
+```
+
+`HashVerifier::parse("md5:<hex>")` checks a file against a published checksum. `session.job(url, path)` gives the job `download` would run, with the session's format verifiers, to add one to:
+
+```rust no_run
+use riprendi::{HashVerifier, SessionBuilder};
+use std::sync::Arc;
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let session = SessionBuilder::new().global_max_connections(2).build()?;
+    let mut job = session.job("https://example.com/dump.sql.gz", None);
+    job.verifiers.push(Arc::new(HashVerifier::parse(
+        "md5:5d41402abc4b2a76b9719d911017c592",
+    )?));
+    let summary = session.execute(job).await?;
+    println!("{:?} verified={}", summary.status, summary.verified);
     Ok(())
 }
 ```

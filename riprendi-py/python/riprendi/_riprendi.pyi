@@ -1,5 +1,8 @@
-from typing import List, Optional, Tuple
+from typing import List, Optional, Tuple, Union
 from enum import Enum
+
+# (url, output_path) or (url, output_path, hash)
+Job = Union[Tuple[str, Optional[str]], Tuple[str, Optional[str], Optional[str]]]
 
 class DownloadStatus(Enum):
     Downloaded = ...
@@ -38,19 +41,31 @@ class Session:
         show_progress: bool = False,
         show_summary: bool = False,
         verify_formats: bool = False,
-        retries: int = 2,
+        retries: int = 5,  # retries in a row; an attempt that makes progress resets the count
         force_download: bool = False,  # download again, ignoring existing files and saved states (status Forced)
+        retry_wait: float = 10.0,  # seconds before the first retry, doubled at each further failure
+        max_retry_wait: float = 300.0,  # longest wait, Retry-After included
+        connect_timeout: float = 30.0,  # seconds to open a connection
+        read_timeout: float = 60.0,  # seconds without data before the attempt fails
+        max_concurrent_downloads: int = 0,  # downloads of a batch in progress at once; 0: no limit
     ) -> None: ...
-    async def download(self, url: str, output_path: Optional[str] = None) -> DownloadSummary:
-        """Downloads one file. A failed download returns a summary with status `Failed`."""
+    async def download(
+        self, url: str, output_path: Optional[str] = None, hash: Optional[str] = None
+    ) -> DownloadSummary:
+        """Downloads one file. A failed download returns a summary with status `Failed`.
 
-    async def download_all(self, jobs: List[Tuple[str, Optional[str]]]) -> List[DownloadSummary]:
-        """Downloads `(url, output_path)` pairs concurrently; summaries in the order of `jobs`.
+        `hash` is "md5:<hex>", "sha1:<hex>" or "sha256:<hex>": the file must match it. A malformed
+        hash raises ValueError.
+        """
+
+    async def download_all(self, jobs: List[Job]) -> List[DownloadSummary]:
+        """Downloads `(url, output_path)` or `(url, output_path, hash)` jobs concurrently;
+        summaries in the order of `jobs`.
 
         A job that would write to the same file as an earlier one is not run: its status is `Failed`.
         """
 
-    async def download_stream(self, jobs: List[Tuple[str, Optional[str]]]) -> DownloadStream:
+    async def download_stream(self, jobs: List[Job]) -> DownloadStream:
         """Like `download_all`, but yields each summary as soon as its download ends.
 
         Summaries come in completion order: tell them apart by `url`.
