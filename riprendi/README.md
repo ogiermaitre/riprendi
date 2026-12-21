@@ -69,7 +69,9 @@ tokio = { version = "1", features = ["full"] }
 anyhow = "1"
 ```
 
-The library also builds without the command-line parser: `default-features = false` leaves out `clap`.
+The library also builds without the command-line tool: `default-features = false` leaves out the `cli` feature (`clap` and `tracing-subscriber`).
+
+The library prints nothing on its own, except the summaries asked for with `show_summary`. Its warnings (a saved state discarded, a server that ignores `Range`, a failed `HEAD` request) are [`tracing`](https://docs.rs/tracing) events at the `WARN` level: install a subscriber, such as `tracing_subscriber::fmt().init()`, to see them.
 
 ### Download one file
 

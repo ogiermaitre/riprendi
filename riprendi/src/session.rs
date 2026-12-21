@@ -258,9 +258,9 @@ impl Session {
 
                     if self.show_summary {
                         if let Some(mp) = &self.multi_progress {
-                            mp.suspend(|| summary.print());
+                            mp.suspend(|| println!("{summary}"));
                         } else {
-                            summary.print();
+                            println!("{summary}");
                         }
                     }
 

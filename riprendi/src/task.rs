@@ -74,15 +74,10 @@ where
     Ok(Duration::from_millis(ms))
 }
 
-impl DownloadSummary {
-    /// Prints a human-readable summary of the download to stdout.
-    ///
-    /// Includes inputs like:
-    /// - Status (Downloaded/Skipped)
-    /// - Metadata (Size, Path)
-    /// - Performance (Duration, Speed)
-    /// - Verification results
-    pub fn print(&self) {
+/// A human-readable report of the download: status, file, size, time, verification and
+/// speed, on several lines (`println!("{summary}")`).
+impl std::fmt::Display for DownloadSummary {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let file_size_display = match self.total_size {
             Some(len) => {
                 let mb = len as f64 / 1024.0 / 1024.0;
@@ -95,32 +90,32 @@ impl DownloadSummary {
             None => "Unknown".to_string(),
         };
 
-        println!("\nDownload Summary:");
-        println!("-----------------");
-        println!("Status: {:?}", self.status);
-        println!(
+        writeln!(f, "\nDownload Summary:")?;
+        writeln!(f, "-----------------")?;
+        writeln!(f, "Status: {:?}", self.status)?;
+        writeln!(
+            f,
             "File:   {}",
             self.file_path
                 .file_name()
                 .unwrap_or_default()
                 .to_string_lossy()
-        );
-        println!("Size:   {}", file_size_display);
-        println!("Time:   {:.2?}", self.duration);
-
-        if self.verified {
-            println!("Verify: Passed");
-        } else {
-            println!("Verify: Skipped");
-        }
+        )?;
+        writeln!(f, "Size:   {}", file_size_display)?;
+        writeln!(f, "Time:   {:.2?}", self.duration)?;
+        writeln!(
+            f,
+            "Verify: {}",
+            if self.verified { "Passed" } else { "Skipped" }
+        )?;
 
         if let Some(len) = self.total_size {
             if self.duration.as_secs_f64() > 0.0 && self.status != DownloadStatus::Skipped {
                 let speed_mbps = (len as f64 / 1024.0 / 1024.0) / self.duration.as_secs_f64();
-                println!("Speed:  {:.2} MiB/s", speed_mbps);
+                writeln!(f, "Speed:  {:.2} MiB/s", speed_mbps)?;
             }
         }
-        println!("-----------------");
+        write!(f, "-----------------")
     }
 }
 
@@ -238,9 +233,9 @@ impl DownloadJobBuilder {
     pub fn build(self) -> DownloadJob {
         let final_path = if let Some(path) = self.output_path {
             if self.output_dir.is_some() {
-                eprintln!(
-                    "Warning: Both `output_path` and `output_dir` are set for URL '{}'. Using `output_path` and ignoring `output_dir`.",
-                    self.url
+                tracing::warn!(
+                    url = %self.url,
+                    "both `output_path` and `output_dir` are set: using `output_path`"
                 );
             }
             Some(path)
@@ -334,19 +329,14 @@ impl DownloadTask {
 
         if content_length.is_none() {
             let warning = if head_ok {
-                "Warning: Server did not provide Content-Length. Resume capabilities disabled."
-                    .to_string()
+                "server did not send Content-Length: downloading without resume".to_string()
             } else {
                 format!(
-                    "Warning: HEAD request returned {}. Resume capabilities disabled.",
+                    "HEAD request returned {}: downloading without resume",
                     head_resp.status()
                 )
             };
-            if let Some(pb) = &self.pb {
-                pb.suspend(|| eprintln!("{}", warning));
-            } else {
-                eprintln!("{}", warning);
-            }
+            self.warn(&warning);
         }
 
         let accept_ranges = head_ok
@@ -608,7 +598,7 @@ impl DownloadTask {
             Err(e) => format!("it is unreadable ({:#})", e),
         };
         self.warn(&format!(
-            "Warning: discarding {}: {}. Restarting from scratch.",
+            "discarding {}: {}; restarting from scratch",
             state_path.display(),
             reason
         ));
@@ -616,11 +606,13 @@ impl DownloadTask {
         Ok(None)
     }
 
-    /// Prints a warning to stderr without breaking the progress bar.
+    /// Emits a `WARN` tracing event for this download, with the progress bars hidden while it is
+    /// written (a subscriber writing to the terminal would otherwise break them).
     fn warn(&self, message: &str) {
+        let emit = || tracing::warn!(url = %self.job.url, "{}", message);
         match &self.pb {
-            Some(pb) => pb.suspend(|| eprintln!("{}", message)),
-            None => eprintln!("{}", message),
+            Some(pb) => pb.suspend(emit),
+            None => emit(),
         }
     }
 
@@ -638,7 +630,7 @@ impl DownloadTask {
             .await
         {
             Err(e) if e.is::<RangeIgnored>() => {
-                self.warn("Warning: Server sent the whole file instead of a range (Range ignored, or file changed since the download started). Falling back to a single-stream download.");
+                self.warn("server sent the whole file instead of a range (Range ignored, or file changed since the download started): falling back to a single stream");
                 if let Some(pb) = &self.pb {
                     pb.set_position(0);
                 }

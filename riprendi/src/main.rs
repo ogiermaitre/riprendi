@@ -5,6 +5,7 @@
 
 use clap::{ArgGroup, Parser};
 use riprendi::SessionBuilder;
+use std::io::IsTerminal;
 use std::path::PathBuf;
 
 /// Command-line arguments definition.
@@ -61,6 +62,16 @@ struct Args {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
+
+    // The library reports its warnings as tracing events: print them on stderr.
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        // Colours only on a terminal, not in a redirected log.
+        .with_ansi(std::io::stderr().is_terminal())
+        .with_max_level(tracing::Level::INFO)
+        .with_target(false)
+        .without_time()
+        .init();
 
     // `--output` names one file: it cannot apply to several URLs.
     if args.urls.len() > 1 && args.output.is_some() {

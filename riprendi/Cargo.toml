@@ -11,13 +11,15 @@ keywords = ["download", "http", "resume", "segmented", "cli"]
 categories = ["command-line-utilities", "network-programming"]
 
 [features]
-default = ["clap"]
+default = ["cli"]
+# The `rpd` command: argument parsing, and printing the library's warnings to stderr.
+cli = ["dep:clap", "dep:tracing-subscriber"]
 
 # The command is `rpd`, short for riprendi (as ripgrep installs `rg`).
 [[bin]]
 name = "rpd"
 path = "src/main.rs"
-required-features = ["clap"]
+required-features = ["cli"]
 
 [dependencies]
 anyhow = "1.0.100"
@@ -34,7 +36,7 @@ serde_json = "1.0.149"
 thiserror = "2.0.18"
 tokio = { version = "1.49.0", features = ["full"] }
 tracing = "0.1.44"
-tracing-subscriber = "0.3.22"
+tracing-subscriber = { version = "0.3.22", optional = true }
 
 [dev-dependencies]
 wiremock = "0.6.5"
