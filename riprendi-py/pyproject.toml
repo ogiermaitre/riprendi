@@ -5,12 +5,19 @@ build-backend = "maturin"
 [project]
 name = "riprendi"
 dynamic = ["version"]
+description = "Resumable, segmented HTTP downloads with integrity checks, from Python (Rust core)"
+readme = "README.md"
+license = "MIT OR Apache-2.0"
 requires-python = ">=3.10"
 classifiers = [
     "Programming Language :: Rust",
     "Programming Language :: Python :: Implementation :: CPython",
     "Programming Language :: Python :: Implementation :: PyPy",
 ]
+
+[project.urls]
+Repository = "https://github.com/ogiermaitre/riprendi"
+Issues = "https://github.com/ogiermaitre/riprendi/issues"
 
 [tool.ruff]
 line-length = 140

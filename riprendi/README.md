@@ -1,138 +1,138 @@
-# Riprendi (Core)
+# riprendi
 
-**Riprendi** is a high-performance, robust download utility and library for Rust, designed to handle large file downloads with extreme reliability. It prioritizes data integrity and correctness, featuring a smart resume mechanism and strict verification options.
+Resumable, segmented HTTP downloads with integrity checks, as a Rust library and as a command-line tool, `rpd`.
 
-This crate (`riprendi`) contains both the library logic and the CLI binary, `rpd`.
+riprendi is made for large files that must arrive intact: a download that stops resumes where it stopped, a file that is already complete is not downloaded again, and a file that is truncated or corrupt is reported as failed instead of being kept.
 
-## Features
+## How it works
 
-- **Robust Resumption**: Never restart a large download again. Riprendi tracks progress in a lightweight sidecar file (`.riprendi`, see below) and automatically resumes from where it left off.
-- **Data Integrity**: Enforces strict `Content-Length` checks and offers optional content verification (e.g., Gzip stream validation) to ensure downloaded files are not corrupted.
-- **Parallel Segmented Downloading**: Splits large files into concurrently downloaded chunks to maximize throughput.
-- **Smart Rewind**: Safely rewinds a few bytes on resume to prevent data corruption at the interruption boundary.
+- **Segmented download.** When the server announces the file size and accepts ranges (`Accept-Ranges: bytes`), and the file is larger than one chunk, it is split into chunks (5 MiB by default) downloaded over several connections. Every chunk must come back as `206 Partial Content` with exactly the requested length. If the server sends the whole file instead (it ignores `Range`), riprendi falls back to a single stream. Otherwise the file is downloaded in a single stream.
+- **Resume.** During a segmented download, the chunks already written are recorded in a state file next to the download, `<file>.riprendi` (JSON). Running the same download again resumes from it. The state is only used if it describes the same download: same size, same chunk size, and same remote file (`ETag` and `Last-Modified` from the server). Otherwise it is discarded with a warning and the download starts over. Chunk requests carry `If-Range`, so a file that changes on the server during the download is detected too. The state file is deleted once the download succeeds.
+- **Files already present.** Without a state file, an existing file counts as complete when it has the remote size and, if the server sends `Last-Modified`, the same modification time. riprendi gives the files it downloads the server's `Last-Modified` time (like `wget -N`), so the next run recognizes them. A file with the right size but another date is downloaded again.
+- **Checks.** After every download, and for files skipped as already present, the file length must match `Content-Length`. Optional verifiers then decode the content: gzip and bzip2 files are decoded through every stream (files made of several concatenated streams included), so a truncated or corrupt file is detected. A file that fails a check is deleted.
+- **Bytes as served.** No `Accept-Encoding` is sent and nothing is decompressed on the fly: the file on disk is the file on the server.
+- **File names.** Without an explicit output path, the name is the last segment of the URL path, percent-decoded, without the query string (`https://host/data.gz?token=x` gives `data.gz`). A URL with no file name gives `index.html`. In a batch, two downloads that would write to the same file are not run together: the first one runs, the later ones fail.
+- **Failures.** An HTTP error status (`404`, `500`, …) fails the download; when the server refuses the file from the first request, nothing is written to disk. Each download is retried (2 retries by default) before it is reported as failed.
 
-### The `.riprendi` State File
-When a download starts, Riprendi creates a sidecar file with the extension `.riprendi` (e.g., `file.zip.riprendi`). This JSON file contains the download state, including which chunks have been successfully downloaded. 
-
-If a download is interrupted, simply running the command again will detect this file and resume automatically. The `.riprendi` file is automatically deleted upon successful completion and verification.
-
-## CLI Usage
+## Command line: `rpd`
 
 ### Installation
 
+From a clone of the repository:
+
 ```bash
-cargo install --path .
+cargo install --path riprendi
 ```
 
-### Basic Usage
+This installs the `rpd` command.
 
-**Download a single file:**
+### Usage
+
 ```bash
+# One file, named after the URL
 rpd https://example.com/huge-dataset.zip
-```
 
-**Rename output file:**
-```bash
+# One file, with another name
 rpd https://example.com/legacy-name.zip --output new-dataset.zip
-```
 
-### Batch Downloading
-
-You can download multiple files in parallel (up to the global connection limit).
-
-**From arguments:**
-```bash
+# Several files, downloaded concurrently within the global connection limit
 rpd https://site.com/file1.zip https://site.com/file2.zip
-```
 
-**From an input file:**
-Create a file `urls.txt` with one URL per line:
-```
-https://site.com/part1.gz
-https://site.com/part2.gz
-```
-Then run:
-```bash
+# URLs read from a file, one per line (blank lines are ignored)
 rpd --input-file urls.txt
+
+# Check the content of .gz and .bz2 files after download
+rpd https://example.com/data.tar.gz --verify
 ```
 
-### Options & Flags
+At the end, `rpd` prints a summary and lists the downloads that failed, with the reason. It exits with status 1 if any download failed.
+
+### Options
 
 | Flag | Description | Default |
 |------|-------------|---------|
-| `--output`, `-o` | Rename output file (single URL only). | Derived from URL |
-| `--input-file` | Path to a file containing a list of URLs. | None |
-| `--max-connections` | Global maximum number of concurrent TCP connections. | 10 |
-| `--chunk-size` | Size of download segments in bytes. | 5MB |
-| `--verify` | Enable content integrity verification (e.g., Gzip checks). | Disabled |
-| `--verbose`, `-v` | Show detailed summary for each download. | False |
-| `--hide-progress` | Hide progress bars (useful for logs). | False |
+| `-o`, `--output <PATH>` | Output file (only with a single URL). | Name taken from the URL |
+| `-i`, `--input-file <PATH>` | File listing the URLs to download, one per line. | |
+| `--max-connections <N>` | Maximum number of concurrent connections, across all downloads. | 10 |
+| `--chunk-size <BYTES>` | Chunk size for segmented downloads. | 5242880 (5 MiB) |
+| `--verify` | Decode `.gz` and `.bz2` files after download to check their content. | Off |
+| `-f`, `--force` | Download again, ignoring existing files and saved states. | Off |
+| `-v`, `--verbose` | Print a summary for each download. | Off |
+| `--hide-progress` | Hide the progress bars. | Off |
 
-### Verification Example
-To ensure that a downloaded Gzip file is valid (structurally intact) before marking it as "Success":
-
-```bash
-rpd https://example.com/data.tar.gz --verify
-```
-If the file is corrupted on the server or during transit (in a way that checksums miss but structure reveals), Riprendi will report an error.
-
-## Library Usage
-
-Add Riprendi to your `Cargo.toml`:
+## Library
 
 ```toml
 [dependencies]
-riprendi = { path = "." } # Or version from crates.io
+riprendi = { git = "https://github.com/ogiermaitre/riprendi", branch = "main" }
 tokio = { version = "1", features = ["full"] }
-anyhow = "1.0"
+anyhow = "1"
 ```
 
-### Basic Example
+The library also builds without the command-line parser: `default-features = false` leaves out `clap`.
 
-```rust
-use riprendi::SessionBuilder;
+### Download one file
+
+```rust no_run
+use riprendi::{DownloadStatus, SessionBuilder};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    // 1. Configure the session (global settings)
     let session = SessionBuilder::new()
-        .global_max_connections(4) // Limit total concurrency
-        .chunk_size(10 * 1024 * 1024) // 10MB chunks
+        .global_max_connections(4)
+        .chunk_size(10 * 1024 * 1024) // 10 MiB
         .show_progress(true)
         .build()?;
 
-    // 2. Start a download
-    let url = "https://example.com/file.zip".to_string();
-    let summary = session.download(url, None).await?;
+    let (summary, _progress_bar) = session
+        .download("https://example.com/file.zip".to_string(), None)
+        .await?;
 
-    println!("Download completed: {:?}", summary.file_path);
+    // A download that failed after all its retries comes back as `Ok`, with status `Failed`.
+    match summary.status {
+        DownloadStatus::Failed => eprintln!("failed: {:?}", summary.error),
+        status => println!("{:?}: {}", status, summary.file_path.display()),
+    }
     Ok(())
 }
 ```
 
-### Advanced: Custom Verification
+`summary.status` is `Downloaded`, `Skipped` (already present), `Forced` (downloaded with `force_download` set) or `Failed`.
 
-You can attach specific verifiers to a download job. For example, to enforce Gzip integrity checking programmatically:
+### Jobs with verifiers
 
-```rust
-use riprendi::{SessionBuilder, DownloadJobBuilder, GzVerifier, Verifier};
+A `DownloadJob` sets the output path or directory and the verifiers of one download. `execute_all` runs several jobs concurrently and returns their results in the same order.
+
+```rust no_run
+use riprendi::{Bz2Verifier, DownloadJobBuilder, SessionBuilder};
 use std::sync::Arc;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let session = SessionBuilder::new().build()?;
+    let session = SessionBuilder::new().retries(5).build()?;
 
-    let job = DownloadJobBuilder::new("https://example.com/archive.gz".to_string())
-        // Add Gzip verifier
-        .add_verifier(Arc::new(GzVerifier::new())) 
-        .build();
+    let jobs = ["2026-10", "2026-11"]
+        .iter()
+        .map(|month| {
+            DownloadJobBuilder::new(format!("https://example.com/dumps/{month}.bz2"))
+                .output_dir("dumps")
+                .add_verifier(Arc::new(Bz2Verifier::new()))
+                .build()
+        })
+        .collect();
 
-    let (summary, _) = session.execute(job).await?;
-    
-    if summary.verified {
-        println!("File verified successfully!");
+    for result in session.execute_all(jobs).await {
+        let (summary, _) = result?;
+        println!("{:?} {:?} verified={}", summary.status, summary.file_path, summary.verified);
     }
-
     Ok(())
 }
 ```
+
+Other verifiers can be written by implementing the `Verifier` trait: `verify` returns `VerifyOutcome::Invalid(reason)` for a file that is not valid, and an error only when the check itself could not run (for example, the file cannot be read).
+
+`SessionLog` gathers summaries into a JSON report, and `file_name_from_url` gives the file name riprendi derives from a URL.
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT), at your option.

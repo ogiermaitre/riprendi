@@ -2,6 +2,12 @@
 name = "riprendi"
 version = "0.1.0-beta.1"
 edition = "2021"
+description = "Resumable, segmented HTTP downloads with integrity checks: a library and the `rpd` command"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/ogiermaitre/riprendi"
+readme = "README.md"
+keywords = ["download", "http", "resume", "segmented", "cli"]
+categories = ["command-line-utilities", "network-programming"]
 
 [features]
 default = ["clap"]

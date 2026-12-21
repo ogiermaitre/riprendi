@@ -1,67 +1,32 @@
-# Riprendi Workspace
+# riprendi
 
-**Riprendi** is a robust, segmented download utility built in Rust. This repository contains the source code for the core Rust library/CLI and its Python bindings.
+Resumable, segmented HTTP downloads with integrity checks: a Rust library, the `rpd` command-line tool, and Python bindings.
 
-## Project Structure
-
-This project is organized as a Cargo Workspace:
-
-- **`riprendi/`**: The Core Rust library and CLI application.
-  - Contains the specialized download engine, session management, and verification logic.
-  - [See Documentation](riprendi/README.md)
-
-- **`riprendi-py/`**: Python bindings for Riprendi.
-  - Exposes the Riprendi engine to Python via `pyo3`.
-  - [See Documentation](riprendi-py/README.md)
-
-## Building the Project
-
-### Prerequisites
-- **Rust Toolchain**: Ensure you have a recent stable version of Rust installed (via `rustup`).
-- **Python**: (Optional) Required only if building the Python bindings.
-
-### Building the Rust CLI (`rpd`)
-
-To build the standalone command-line tool:
+A download that stops resumes where it stopped, a file that is already complete is not downloaded again, and a file that is truncated or corrupt (wrong length, invalid gzip or bzip2 data) is reported as failed instead of being kept.
 
 ```bash
-# Build release binary
-cargo build --release -p riprendi
-
-# Run directly
-cargo run -p riprendi -- --help
+cargo install --path riprendi
+rpd --verify https://example.com/dumps/2026-11.bz2
 ```
 
-The binary will be located at `target/release/rpd`.
+## Repository layout
 
-### Building the Python Bindings (`riprendi-py`)
+This is a Cargo workspace:
 
-The Python bindings use `maturin` as the build backend.
-
-1.  **Install Maturin**:
-    ```bash
-    pip install maturin
-    # OR using uv
-    uv tool install maturin
-    ```
-
-2.  **Build and Install**:
-    ```bash
-    # Install into current virtualenv
-    maturin develop
-    
-    # Or build a wheel
-    maturin build --release
-    ```
-
-For more detailed Python instructions, refer to [riprendi-py/README.md](riprendi-py/README.md).
+- [`riprendi/`](riprendi/README.md): the library and the `rpd` command. Its README explains how downloads are segmented, resumed, skipped and checked.
+- [`riprendi-py/`](riprendi-py/README.md): Python bindings (`import riprendi`), built with PyO3 and maturin.
 
 ## Development
 
-- **Run Tests**: `cargo test`
-- **Lint**: `cargo clippy`
-- **Format**: `cargo fmt`
+```bash
+cargo test -p riprendi      # tests, doctests included
+cargo clippy -p riprendi
+cargo fmt
+cargo run -p riprendi -- --help
+```
+
+The Python extension is built with maturin, from `riprendi-py/` (see its [README](riprendi-py/README.md#building-from-source)).
 
 ## License
 
-[MIT](LICENSE)
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT), at your option.

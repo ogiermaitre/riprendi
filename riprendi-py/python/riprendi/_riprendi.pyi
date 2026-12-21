@@ -1,10 +1,11 @@
-from typing import Optional, List, Tuple
+from typing import List, Optional, Tuple
 from enum import Enum
 
 class DownloadStatus(Enum):
     Downloaded = ...
     Resumed = ...
     Skipped = ...
+    Forced = ...
     Failed = ...
 
 class DownloadSummary:
@@ -15,6 +16,13 @@ class DownloadSummary:
     verified: bool
     retries: int
     error: Optional[str]
+
+class DownloadStream:
+    """Async iterator over the summaries of `Session.download_stream`, in completion order."""
+
+    def __aiter__(self) -> "DownloadStream": ...
+    async def __anext__(self) -> DownloadSummary: ...
+    async def next(self) -> DownloadSummary: ...
 
 class Session:
     def __init__(
@@ -29,14 +37,11 @@ class Session:
         verify_formats: bool = False,
         retries: int = 2,
     ) -> None: ...
-    
-    async def download(
-        self, 
-        url: str, 
-        output_path: Optional[str] = None
-    ) -> DownloadSummary: ...
-    
-    async def download_all(
-        self, 
-        jobs: List[Tuple[str, Optional[str]]]
-    ) -> List[DownloadSummary]: ...
+    async def download(self, url: str, output_path: Optional[str] = None) -> DownloadSummary:
+        """Downloads one file. A failed download returns a summary with status `Failed`."""
+
+    async def download_all(self, jobs: List[Tuple[str, Optional[str]]]) -> List[DownloadSummary]:
+        """Downloads `(url, output_path)` pairs concurrently; summaries in the order of `jobs`."""
+
+    async def download_stream(self, jobs: List[Tuple[str, Optional[str]]]) -> DownloadStream:
+        """Like `download_all`, but yields each summary as soon as its download ends."""

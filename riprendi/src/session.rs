@@ -15,11 +15,11 @@ use crate::verifier::{Bz2Verifier, GzVerifier, Verifier};
 /// Holds shared resources (like the HTTP client and connection semaphore) and configuration
 /// that applies to all downloads initiated from it.
 pub struct Session {
-    /// Resuable HTTP client (internally manages connection pooling).
+    /// Reusable HTTP client (internally manages connection pooling).
     pub(crate) client: reqwest::Client,
     /// Global semaphore to limit concurrent TCP connections across all tasks.
     pub(crate) global_semaphore: Arc<Semaphore>,
-    /// How often to save the state file during download (currently unused in logic, but good for future).
+    /// Minimum time between two saves of the state file (see [`SessionBuilder::save_state_interval`]).
     pub(crate) save_state_interval: Duration,
 
     /// Default chunk size for segmented downloads in bytes.
@@ -105,7 +105,11 @@ impl SessionBuilder {
         self
     }
 
-    /// Set the interval for saving resumption state (currently placeholder).
+    /// Set the minimum time between two saves of the resume state (default 60 s).
+    ///
+    /// The state is written when the segmented download starts, then when a chunk completes
+    /// and at least this long has passed since the last save. An interrupted download
+    /// downloads again the chunks completed since the last save.
     pub fn save_state_interval(mut self, interval: Duration) -> Self {
         self.save_state_interval = interval;
         self

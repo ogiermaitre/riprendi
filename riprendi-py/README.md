@@ -1,71 +1,65 @@
-# Riprendi Python Bindings (`riprendi-py`)
+# riprendi for Python
 
-This crate provides Python bindings for the `riprendi` high-performance download library. It exposes the core functionality of Riprendi to Python asynchronous applications.
+Python bindings for [riprendi](https://github.com/ogiermaitre/riprendi): resumable, segmented HTTP downloads with integrity checks. The downloads run in Rust; the API is `asyncio`.
 
-## High-Level Features
-
-- **Asyncio Support**: Native integration with Python's `asyncio` for non-blocking downloads.
-- **Robustness**: Inherits Riprendi's smart resume, segmenting, and verification capabilities.
-- **Type Hints**: Fully typed API for better developer experience.
+See the [riprendi README](https://github.com/ogiermaitre/riprendi/blob/main/riprendi/README.md#how-it-works) for how downloads are resumed, skipped and checked: the behaviour is the same from Python.
 
 ## Usage
 
 ```python
-import riprendi
 import asyncio
 
+from riprendi import DownloadStatus, Session
+
+
 async def main():
-    # 1. Initialize the session
-    session = riprendi.Session(
-        user_agent="MyDownloader/1.0",
+    session = Session(
+        user_agent="MyDownloader/1.0 (contact@example.com)",
         global_max_connections=5,
-        show_progress=True
+        verify_formats=True,  # decode .gz and .bz2 files after download
     )
 
-    # 2. Download a file
-    summary = await session.download(
-        "https://example.com/huge-file.zip",
-        output_path="data.zip"
-    )
+    summary = await session.download("https://example.com/huge-file.gz", output_path="data.gz")
+    if summary.status == DownloadStatus.Failed:
+        print(f"failed: {summary.error}")
+    else:
+        print(f"{summary.status}: {summary.file_path}")
 
-    print(f"Downloaded to {summary.file_path}")
-    print(f"Status: {summary.status}")
+    # Several files: summaries in the order of the jobs
+    summaries = await session.download_all([
+        ("https://example.com/a.bz2", None),  # file name taken from the URL
+        ("https://example.com/b.bz2", "b-copy.bz2"),
+    ])
 
-if __name__ == "__main__":
-    asyncio.run(main())
+    # Or one summary at a time, as each download ends
+    stream = await session.download_stream([("https://example.com/c.bz2", None)])
+    async for summary in stream:
+        print(summary.file_path, summary.status)
+
+
+asyncio.run(main())
 ```
 
-## Building from Source
+A download that fails after its retries does not raise: its summary has the status `DownloadStatus.Failed` and the reason in `error`. `RuntimeError` is raised only for errors outside the download itself.
 
-This project uses `maturin` to build the Python extension from Rust code.
+## Building from source
 
-### Prerequisites
+The extension is built with [maturin](https://www.maturin.rs). It needs a Rust toolchain and Python 3.10 to 3.13 (PyO3 0.23 does not support 3.14 yet).
 
-- Rust toolchain (stable)
-- Python 3.7+
-- `uv` (recommended) or `pip`
+From the `riprendi-py/` directory:
 
-### Build Steps
+```bash
+uv venv --python 3.13
+source .venv/bin/activate
+uv pip install maturin
 
-1.  **Setup Virtual Environment**
-    ```bash
-    uv venv
-    source .venv/bin/activate
-    ```
+# Build and install into the virtual environment
+maturin develop
 
-2.  **Install Build Tools**
-    ```bash
-    uv pip install maturin
-    ```
+# Or build a wheel
+maturin build --release
+```
 
-3.  **Build and Install**
-    
-    To build the bindings and install them into your current virtual environment:
-    ```bash
-    maturin develop
-    ```
-    
-    To build a release wheel:
-    ```bash
-    maturin build --release
-    ```
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT), at your option.

@@ -1,35 +1,51 @@
-//! # Riprendi Library
+//! # riprendi
 //!
-//! `riprendi` is a robust, high-performance download utility and library designed for reliability and integrity.
-//! It supports segmented downloading, automatic resumption, and strict verification mechanisms.
+//! Resumable, segmented HTTP downloads with integrity checks. The same crate provides the
+//! `rpd` command-line tool.
 //!
-//! ## Modules
+//! A file whose server accepts ranges is downloaded in chunks, over several connections. The
+//! chunks already written are recorded in a state file next to the download
+//! (`<file>.riprendi`), so an interrupted download resumes where it stopped. After the
+//! download, the file length is checked against `Content-Length`, and optional verifiers check
+//! its content (every stream of a gzip or bzip2 file is decoded).
 //!
+//! ## Core components
 //!
-//! ## Core Components
+//! - [`SessionBuilder`] / [`Session`]: configuration shared by all downloads (HTTP client,
+//!   global connection limit, chunk size, retries), and the methods that run them.
+//! - [`DownloadJobBuilder`] / [`DownloadJob`]: one download: URL, output path, verifiers.
+//! - [`DownloadSummary`]: the result of a download, with its [`DownloadStatus`].
+//! - [`Verifier`]: trait for content checks ([`GzVerifier`], [`Bz2Verifier`]).
 //!
-//! - [`Session`]: The main entry point for configuring and executing downloads.
-//! - [`DownloadJob`]: Defines the work to be done.
-//! - [`DownloadSummary`]: The result of a completed download.
-//! - [`Verifier`]: Trait for file integrity checking (e.g., [`LengthVerifier`], [`GzVerifier`]).
-//!
+//! A download that fails after all its retries is returned as `Ok` with
+//! [`DownloadStatus::Failed`] and the error in [`DownloadSummary::error`]: check the status.
 //!
 //! ## Example
 //!
 //! ```rust,no_run
-//! use riprendi::SessionBuilder;
+//! use riprendi::{DownloadStatus, SessionBuilder};
 //!
 //! #[tokio::main]
 //! async fn main() -> anyhow::Result<()> {
 //!     let session = SessionBuilder::new()
-//!         .chunk_size(10 * 1024 * 1024) // 10MB chunks
+//!         .chunk_size(10 * 1024 * 1024) // 10 MiB chunks
 //!         .build()?;
 //!
-//!     let summary = session.download("https://example.com/file.zip".to_string(), None).await?;
-//!     println!("Downloaded to: {:?}", summary.file_path);
+//!     let (summary, _progress_bar) = session
+//!         .download("https://example.com/file.zip".to_string(), None)
+//!         .await?;
+//!     match summary.status {
+//!         DownloadStatus::Failed => eprintln!("failed: {:?}", summary.error),
+//!         status => println!("{:?}: {}", status, summary.file_path.display()),
+//!     }
 //!     Ok(())
 //! }
 //! ```
+
+// Compiles the README's examples as doctests, so that they keep up with the API.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;
 
 mod naming;
 mod session;
