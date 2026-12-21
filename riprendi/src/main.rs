@@ -5,6 +5,7 @@
 
 use clap::{ArgGroup, Parser};
 use riprendi::SessionBuilder;
+use std::io::IsTerminal;
 use std::path::PathBuf;
 
 /// Command-line arguments definition.
@@ -62,8 +63,17 @@ struct Args {
 async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
 
-    // Safety Check: Ambiguous renaming
-    // We cannot rename 10 files to the same "output.txt", so block it.
+    // The library reports its warnings as tracing events: print them on stderr.
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        // Colours only on a terminal, not in a redirected log.
+        .with_ansi(std::io::stderr().is_terminal())
+        .with_max_level(tracing::Level::INFO)
+        .with_target(false)
+        .without_time()
+        .init();
+
+    // `--output` names one file: it cannot apply to several URLs.
     if args.urls.len() > 1 && args.output.is_some() {
         anyhow::bail!("Cannot use --output when multiple URLs are provided.");
     }
@@ -108,8 +118,8 @@ async fn main() -> anyhow::Result<()> {
             .map(|url| (url, None))
             .collect()
     } else {
-        // Should be unreachable due to clap required group, but safe fallback
-        Vec::new()
+        // The clap group requires `urls` or `--input-file`.
+        unreachable!("clap requires URLs or an input file")
     };
 
     if jobs.is_empty() {
@@ -127,19 +137,24 @@ async fn main() -> anyhow::Result<()> {
     let mut verified_count = 0;
     let mut fail_count = 0;
     let mut total_bytes = 0u64;
+    let mut downloaded_bytes = 0u64;
     let mut failed_urls = Vec::new();
 
     for (i, res) in results.into_iter().enumerate() {
         // A download that failed after all retries comes back as `Ok` with status `Failed`;
         // `Err` is only returned for errors outside the download itself.
         let failure = match res {
-            Ok((summary, _)) if summary.status == riprendi::DownloadStatus::Failed => {
+            Ok(summary) if summary.status == riprendi::DownloadStatus::Failed => {
                 Some(summary.error.unwrap_or_else(|| "unknown error".to_string()))
             }
-            Ok((summary, _)) => {
-                // Sum of the sizes of the files obtained, skipped ones included: the summary
-                // does not tell how many bytes were actually transferred.
-                total_bytes += summary.total_size.unwrap_or(0);
+            Ok(summary) => {
+                // Sizes of the files obtained, skipped ones included; the speed only counts
+                // the bytes downloaded now (not skipped files, not resumed bytes).
+                let size = summary.total_size.unwrap_or(0);
+                total_bytes += size;
+                if summary.status != riprendi::DownloadStatus::Skipped {
+                    downloaded_bytes += size.saturating_sub(summary.resumed_bytes);
+                }
                 if summary.verified {
                     verified_count += 1;
                 }
@@ -174,7 +189,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     if total_duration.as_secs_f64() > 0.0 {
-        let avg_speed = (total_bytes as f64 / 1024.0 / 1024.0) / total_duration.as_secs_f64();
+        let avg_speed = (downloaded_bytes as f64 / 1024.0 / 1024.0) / total_duration.as_secs_f64();
         println!("Average Speed:  {:.2} MiB/s", avg_speed);
     }
 

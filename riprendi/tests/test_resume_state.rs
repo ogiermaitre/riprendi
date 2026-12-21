@@ -1,10 +1,11 @@
 //! A saved `.riprendi` state is only trusted for the exact download it describes, and a
-//! complete file is recognised by its size and modification time (issue #4).
+//! complete file is recognised by its size and modification time (issue #4). The summary
+//! tells a resume from a previous run apart from a fresh download or a retry (issue #15).
 
 use riprendi::{DownloadStatus, DownloadSummary, SessionBuilder};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use wiremock::matchers::{method, path};
+use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 /// 45 bytes: with 10-byte chunks, the download is split into 5 segments.
@@ -88,7 +89,7 @@ async fn download(mock: &MockServer, output: &Path) -> DownloadSummary {
         .retries(0)
         .build()
         .expect("Failed to build session");
-    let (summary, _) = session
+    let summary = session
         .download(
             format!("{}{}", mock.uri(), ROUTE),
             Some(output.to_path_buf()),
@@ -132,6 +133,13 @@ async fn assert_downloaded(summary: &DownloadSummary, output: &Path, expected: &
     assert!(!state_path(output).exists(), "state file should be removed");
 }
 
+/// Asserts the summary keeps why the saved state was discarded, and reports no resume.
+fn assert_discarded(summary: &DownloadSummary, reason: &str) {
+    let found = summary.discarded_state.as_deref().unwrap_or_default();
+    assert!(found.contains(reason), "expected {reason:?}, got {found:?}");
+    assert_eq!(summary.resumed_bytes, 0);
+}
+
 fn mtime_secs(output: &Path) -> u64 {
     std::fs::metadata(output)
         .unwrap()
@@ -162,6 +170,7 @@ async fn test_state_with_other_chunk_size_is_discarded() {
 
     let summary = download(&mock, &output).await;
     assert_downloaded(&summary, &output, BODY).await;
+    assert_discarded(&summary, "does not match");
     let _ = tokio::fs::remove_dir_all(&dir).await;
 }
 
@@ -184,6 +193,7 @@ async fn test_state_without_partial_file_is_discarded() {
 
     let summary = download(&mock, &output).await;
     assert_downloaded(&summary, &output, BODY).await;
+    assert_discarded(&summary, "missing or truncated");
     let _ = tokio::fs::remove_dir_all(&dir).await;
 }
 
@@ -207,6 +217,7 @@ async fn test_state_for_changed_remote_file_is_discarded() {
 
     let summary = download(&mock, &output).await;
     assert_downloaded(&summary, &output, BODY_V2).await;
+    assert_discarded(&summary, "does not match");
     let _ = tokio::fs::remove_dir_all(&dir).await;
 }
 
@@ -231,6 +242,7 @@ async fn test_unreadable_state_is_discarded() {
 
     let summary = download(&mock, &output).await;
     assert_downloaded(&summary, &output, BODY).await;
+    assert_discarded(&summary, "unreadable");
     let _ = tokio::fs::remove_dir_all(&dir).await;
 }
 
@@ -357,4 +369,153 @@ async fn count_gets(mock: &MockServer) -> usize {
         .iter()
         .filter(|r| r.method.as_str() == "GET")
         .count()
+}
+
+#[tokio::test]
+async fn test_resume_from_previous_run_is_reported() {
+    let mock = MockServer::start().await;
+    mount(
+        &mock,
+        FileServer {
+            body: BODY,
+            etag: Some("\"v1\""),
+            last_modified: None,
+        },
+    )
+    .await;
+    let dir = temp_dir("report_resumed").await;
+    let output = dir.join("file.bin");
+    // A previous run wrote the first two chunks, then stopped.
+    let mut partial = BODY[..20].to_vec();
+    partial.resize(BODY.len(), b'X');
+    tokio::fs::write(&output, &partial).await.unwrap();
+    write_state(&output, 10, "\"v1\"", &[true, true, false, false, false]).await;
+
+    let summary = download(&mock, &output).await;
+
+    assert_eq!(
+        summary.status,
+        DownloadStatus::Resumed,
+        "{:?}",
+        summary.error
+    );
+    assert_eq!(summary.resumed_bytes, 20);
+    assert_eq!(summary.discarded_state, None);
+    assert_eq!(tokio::fs::read(&output).await.unwrap(), BODY);
+    assert!(
+        !state_path(&output).exists(),
+        "state file should be removed"
+    );
+    // Only the three missing chunks were requested.
+    let ranges = mock
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.headers.get("range").is_some())
+        .count();
+    assert_eq!(ranges, 3);
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+}
+
+#[tokio::test]
+async fn test_other_last_modified_restarts_and_reports_why() {
+    let mock = MockServer::start().await;
+    mount(
+        &mock,
+        FileServer {
+            body: BODY,
+            etag: None,
+            last_modified: Some(LAST_MODIFIED),
+        },
+    )
+    .await;
+    let dir = temp_dir("report_discarded").await;
+    let output = dir.join("file.bin");
+    tokio::fs::write(&output, BODY).await.unwrap();
+    // State saved when the remote file had another date.
+    let state = serde_json::json!({
+        "version": 1,
+        "total_size": BODY.len(),
+        "chunk_size": 10,
+        "remote": { "etag": null, "last_modified": "Tue, 20 Oct 2015 07:28:00 GMT" },
+        "chunks_completed": [true, true, false, false, false],
+    });
+    tokio::fs::write(state_path(&output), state.to_string())
+        .await
+        .unwrap();
+
+    let summary = download(&mock, &output).await;
+
+    assert_downloaded(&summary, &output, BODY).await;
+    assert_discarded(&summary, "does not match");
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+}
+
+#[tokio::test]
+async fn test_retry_within_a_session_is_not_a_resume() {
+    let mock = MockServer::start().await;
+    // The third chunk fails once: the first attempt stops, the retry reloads the state the
+    // first attempt saved.
+    Mock::given(method("GET"))
+        .and(path(ROUTE))
+        .and(header("range", "bytes=20-29"))
+        .respond_with(ResponseTemplate::new(500))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&mock)
+        .await;
+    mount(
+        &mock,
+        FileServer {
+            body: BODY,
+            etag: Some("\"v1\""),
+            last_modified: None,
+        },
+    )
+    .await;
+    let dir = temp_dir("report_retry").await;
+    let output = dir.join("file.bin");
+
+    let session = SessionBuilder::new()
+        .chunk_size(10)
+        .retries(1)
+        // Save after every chunk, so the retry finds chunks marked as done.
+        .save_state_interval(Duration::ZERO)
+        .build()
+        .unwrap();
+    let summary = session
+        .download(format!("{}{}", mock.uri(), ROUTE), Some(output.clone()))
+        .await
+        .unwrap();
+
+    assert_downloaded(&summary, &output, BODY).await;
+    assert_eq!(summary.retries, 1);
+    assert_eq!(summary.resumed_bytes, 0);
+    assert_eq!(summary.discarded_state, None);
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+}
+
+#[test]
+fn test_speed_counts_only_downloaded_bytes_and_old_json_still_reads() {
+    let mib = 1024 * 1024;
+    let summary = DownloadSummary {
+        file_path: PathBuf::from("file.bin"),
+        total_size: Some(100 * mib),
+        duration: Duration::from_secs(1),
+        status: DownloadStatus::Resumed,
+        verified: false,
+        retries: 0,
+        resumed_bytes: 50 * mib,
+        discarded_state: None,
+        error: None,
+    };
+    let report = summary.to_string();
+    assert!(report.contains("Speed:  50.00 MiB/s"), "{report}");
+
+    // A summary written before these fields existed.
+    let old = r#"{"file_path":"f","size":3,"duration_ms":5,"status":"Downloaded","verified":false,"retries":0}"#;
+    let parsed: DownloadSummary = serde_json::from_str(old).unwrap();
+    assert_eq!(parsed.resumed_bytes, 0);
+    assert_eq!(parsed.discarded_state, None);
 }

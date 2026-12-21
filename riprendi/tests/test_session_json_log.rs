@@ -117,7 +117,7 @@ async fn test_multiple_jobs_custom_output_bz2_json_log_with_failure() {
     let mut summaries: Vec<DownloadSummary> = Vec::new();
 
     for result in results {
-        let (summary, _) = result.expect("Should not fail thanks to retry catching");
+        let summary = result.expect("Should not fail thanks to retry catching");
         summaries.push(summary);
     }
 

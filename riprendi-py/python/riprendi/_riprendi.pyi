@@ -15,6 +15,8 @@ class DownloadSummary:
     status: DownloadStatus
     verified: bool
     retries: int
+    resumed_bytes: int  # bytes reused from a previous run (status Resumed), else 0
+    discarded_state: Optional[str]  # why a saved state was discarded, if one was
     error: Optional[str]
 
 class DownloadStream:
@@ -27,7 +29,7 @@ class DownloadStream:
 class Session:
     def __init__(
         self,
-        user_agent: str = "riprendi/0.1.0",
+        user_agent: str = ...,  # "riprendi/<version>"
         global_max_connections: int = 10,
         chunk_size: int = 5242880,
         save_state_interval: int = 60,

@@ -50,6 +50,10 @@ pub struct PyDownloadSummary {
     #[pyo3(get)]
     retries: u32,
     #[pyo3(get)]
+    resumed_bytes: u64,
+    #[pyo3(get)]
+    discarded_state: Option<String>,
+    #[pyo3(get)]
     error: Option<String>,
 }
 
@@ -62,6 +66,8 @@ impl From<DownloadSummary> for PyDownloadSummary {
             status: s.status.into(),
             verified: s.verified,
             retries: s.retries,
+            resumed_bytes: s.resumed_bytes,
+            discarded_state: s.discarded_state,
             error: s.error,
         }
     }
@@ -75,6 +81,8 @@ fn create_fail_summary(error: String) -> PyDownloadSummary {
         status: PyDownloadStatus::Failed,
         verified: false,
         retries: 0,
+        resumed_bytes: 0,
+        discarded_state: None,
         error: Some(error),
     }
 }
@@ -93,7 +101,7 @@ impl PyDownloadStream {
     async fn next(&self) -> PyResult<PyObject> {
         let mut rx = self.rx.lock().await;
         match rx.recv().await {
-            Some(summary) => Python::with_gil(|py| Ok(summary.into_py_any(py)?)),
+            Some(summary) => Python::with_gil(|py| summary.into_py_any(py)),
             None => Err(PyErr::new::<pyo3::exceptions::PyStopAsyncIteration, _>(
                 "stream exhausted",
             )),
@@ -110,7 +118,7 @@ pub struct PySession {
 impl PySession {
     #[new]
     #[pyo3(signature = (
-        user_agent="riprendi/0.1.0",
+        user_agent=riprendi_core::DEFAULT_USER_AGENT,
         global_max_connections=10,
         chunk_size=5242880, // 5MB
         save_state_interval=60,
@@ -170,7 +178,7 @@ impl PySession {
             .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))?;
 
         match result {
-            Ok((summary, _pb)) => Ok(PyDownloadSummary::from(summary)),
+            Ok(summary) => Ok(PyDownloadSummary::from(summary)),
             Err(e) => Err(PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(
                 e.to_string(),
             )),
@@ -197,7 +205,7 @@ impl PySession {
         let mut py_summaries = Vec::new();
         for res in results {
             match res {
-                Ok((summary, _)) => py_summaries.push(PyDownloadSummary::from(summary)),
+                Ok(summary) => py_summaries.push(PyDownloadSummary::from(summary)),
                 Err(e) => {
                     py_summaries.push(create_fail_summary(e.to_string()));
                 }
@@ -229,7 +237,7 @@ impl PySession {
 
             while let Some(result) = stream.next().await {
                 let summary = match result {
-                    Ok((summary, _)) => PyDownloadSummary::from(summary),
+                    Ok(summary) => PyDownloadSummary::from(summary),
                     Err(e) => create_fail_summary(e.to_string()),
                 };
 

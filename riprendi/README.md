@@ -69,7 +69,9 @@ tokio = { version = "1", features = ["full"] }
 anyhow = "1"
 ```
 
-The library also builds without the command-line parser: `default-features = false` leaves out `clap`.
+The library also builds without the command-line tool: `default-features = false` leaves out the `cli` feature (`clap` and `tracing-subscriber`).
+
+The library prints nothing on its own, except the summaries asked for with `show_summary`. Its warnings (a saved state discarded, a server that ignores `Range`, a failed `HEAD` request) are [`tracing`](https://docs.rs/tracing) events at the `WARN` level: install a subscriber, such as `tracing_subscriber::fmt().init()`, to see them.
 
 ### Download one file
 
@@ -84,7 +86,7 @@ async fn main() -> anyhow::Result<()> {
         .show_progress(true)
         .build()?;
 
-    let (summary, _progress_bar) = session
+    let summary = session
         .download("https://example.com/file.zip".to_string(), None)
         .await?;
 
@@ -97,7 +99,7 @@ async fn main() -> anyhow::Result<()> {
 }
 ```
 
-`summary.status` is `Downloaded`, `Skipped` (already present), `Forced` (downloaded with `force_download` set) or `Failed`.
+`summary.status` is `Downloaded`, `Resumed` (continued from the state a previous run left; `summary.resumed_bytes` says how much was reused), `Skipped` (already present), `Forced` (downloaded with `force_download` set) or `Failed`. When a saved state could not be used, `summary.discarded_state` says why. A retry within the same call is not a resume: it shows in `summary.retries`.
 
 ### Jobs with verifiers
 
@@ -122,14 +124,14 @@ async fn main() -> anyhow::Result<()> {
         .collect();
 
     for result in session.execute_all(jobs).await {
-        let (summary, _) = result?;
+        let summary = result?;
         println!("{:?} {:?} verified={}", summary.status, summary.file_path, summary.verified);
     }
     Ok(())
 }
 ```
 
-Other verifiers can be written by implementing the `Verifier` trait: `verify` returns `VerifyOutcome::Invalid(reason)` for a file that is not valid, and an error only when the check itself could not run (for example, the file cannot be read).
+Other verifiers can be written by implementing the `Verifier` trait: `verify` returns `VerifyOutcome::Invalid(reason)` for a file that is not valid, and an error only when the check itself could not run (for example, the file cannot be read). It receives a `Progress` to report how much of the file it has checked; `Progress::hidden()` serves when calling a verifier directly.
 
 `SessionLog` gathers summaries into a JSON report, and `file_name_from_url` gives the file name riprendi derives from a URL.
 

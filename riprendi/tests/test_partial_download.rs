@@ -62,20 +62,26 @@ async fn test_partial_download_resume() {
 
     // Write first 10 bytes (0s)
     let mut file = tokio::fs::File::create(&output_file).await.unwrap();
-    file.write_all(&full_content[0..10].as_bytes())
+    file.write_all(&full_content.as_bytes()[0..10])
         .await
         .unwrap();
     file.sync_all().await.unwrap();
     file.sync_all().await.unwrap();
     drop(file); // Ensure closed
 
-    // Create State File to enable resume
-    let mut state = riprendi::DownloadState::new(30, 10, riprendi::RemoteIdentity::default());
-    state.chunks_completed[0] = true;
-    // logic matches: output_path.with_extension(format!("{}{}", ext, ".riprendi"))
-    // file is .txt, so .txt.riprendi
+    // Saved state next to the file: first 10-byte chunk done, for a 30-byte remote file
+    // that has neither ETag nor Last-Modified (as served by the mock).
+    let state = serde_json::json!({
+        "version": 1,
+        "total_size": 30,
+        "chunk_size": 10,
+        "remote": { "etag": null, "last_modified": null },
+        "chunks_completed": [true, false, false],
+    });
     let state_path = output_dir.join("resumed_file.txt.riprendi");
-    state.save_to_file(&state_path).await.unwrap();
+    tokio::fs::write(&state_path, state.to_string())
+        .await
+        .unwrap();
 
     // 4. Start Download
     let url = format!("{}{}", mock_server.uri(), file_path);

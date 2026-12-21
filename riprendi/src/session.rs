@@ -8,7 +8,10 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::Semaphore;
 
 use crate::naming::file_name_from_url;
-use crate::task::{DownloadJob, DownloadStatus, DownloadSummary, DownloadTask};
+
+/// User-Agent sent when none is configured: `riprendi/<version>`.
+pub const DEFAULT_USER_AGENT: &str = concat!("riprendi/", env!("CARGO_PKG_VERSION"));
+use crate::task::{DownloadJob, DownloadStatus, DownloadSummary, DownloadTask, ResumeTracker};
 use crate::verifier::{Bz2Verifier, GzVerifier, Verifier};
 
 /// The central manager for download operations.
@@ -57,7 +60,7 @@ pub struct SessionBuilder {
 impl Default for SessionBuilder {
     fn default() -> Self {
         Self {
-            user_agent: "riprendi/0.1.0".to_string(),
+            user_agent: DEFAULT_USER_AGENT.to_string(),
             global_max_connections: 10,
             chunk_size: 1024 * 1024 * 5, // 5MB default
             save_state_interval: Duration::from_secs(60),
@@ -214,12 +217,9 @@ impl Session {
     /// This is the most flexible way to start a download, allowing full control over
     /// verification strategies, output paths, and per-job settings.
     ///
-    /// Returns a tuple containing the [`DownloadSummary`] and an optional [`ProgressBar`]
-    /// (if `show_progress` was enabled).
-    pub async fn execute(
-        &self,
-        job: DownloadJob,
-    ) -> anyhow::Result<(DownloadSummary, Option<ProgressBar>)> {
+    /// A download that fails after all its retries is returned as `Ok`, with
+    /// [`DownloadStatus::Failed`] and the error in the summary: check `summary.status`.
+    pub async fn execute(&self, job: DownloadJob) -> anyhow::Result<DownloadSummary> {
         let pb = if self.show_progress {
             let pb = ProgressBar::new(0); // Will set length later
             pb.set_style(ProgressStyle::default_bar()
@@ -239,6 +239,8 @@ impl Session {
         let max_retries = self.retries;
         // Measured across all attempts, so a failure summary reports the time actually spent.
         let start_time = std::time::Instant::now();
+        // Shared by the attempts, so that a retry is not taken for a resume from a previous run.
+        let tracker = Arc::new(std::sync::Mutex::new(ResumeTracker::default()));
 
         loop {
             let task = DownloadTask::new(
@@ -250,21 +252,22 @@ impl Session {
                 pb.clone(),
                 self.save_state_interval,
                 self.force_download,
+                tracker.clone(),
             );
 
             match task.run().await {
-                Ok((mut summary, pb_ret)) => {
+                Ok(mut summary) => {
                     summary.retries = attempts;
 
                     if self.show_summary {
                         if let Some(mp) = &self.multi_progress {
-                            mp.suspend(|| summary.print());
+                            mp.suspend(|| println!("{summary}"));
                         } else {
-                            summary.print();
+                            println!("{summary}");
                         }
                     }
 
-                    return Ok((summary, pb_ret));
+                    return Ok(summary);
                 }
                 Err(e) => {
                     if attempts < max_retries {
@@ -283,6 +286,8 @@ impl Session {
                             status: DownloadStatus::Failed,
                             verified: false,
                             retries: attempts,
+                            resumed_bytes: 0,
+                            discarded_state: tracker.lock().unwrap().discarded_state.clone(),
                             // `{:#}` keeps the cause chain ("Failed HEAD request: connection refused").
                             error: Some(format!("{:#}", e)),
                         };
@@ -298,7 +303,7 @@ impl Session {
                         // Final failures are reported as `Ok` with `DownloadStatus::Failed`, not `Err`,
                         // so that callers get a summary (retries, error) to log, e.g. in a `SessionLog`.
                         // Callers must check `summary.status`.
-                        return Ok((fail_summary, pb));
+                        return Ok(fail_summary);
                     }
                 }
             }
@@ -315,14 +320,14 @@ impl Session {
     pub async fn execute_all(
         &self,
         jobs: Vec<DownloadJob>,
-    ) -> Vec<anyhow::Result<(DownloadSummary, Option<ProgressBar>)>> {
+    ) -> Vec<anyhow::Result<DownloadSummary>> {
         let conflicts = output_path_conflicts(&jobs);
         let tasks = jobs
             .into_iter()
             .zip(conflicts)
             .map(|(job, conflict)| async move {
                 match conflict {
-                    Some(error) => Ok((self.conflict_summary(&job, error), None)),
+                    Some(error) => Ok(self.conflict_summary(&job, error)),
                     None => self.execute(job).await,
                 }
             });
@@ -345,6 +350,8 @@ impl Session {
             status: DownloadStatus::Failed,
             verified: false,
             retries: 0,
+            resumed_bytes: 0,
+            discarded_state: None,
             error: Some(error),
         }
     }
@@ -360,7 +367,7 @@ impl Session {
         &self,
         url: String,
         output_path: Option<PathBuf>,
-    ) -> anyhow::Result<(DownloadSummary, Option<ProgressBar>)> {
+    ) -> anyhow::Result<DownloadSummary> {
         self.execute(self.default_job(url, output_path)).await
     }
 
@@ -395,7 +402,7 @@ impl Session {
     pub async fn download_all(
         &self,
         jobs: Vec<(String, Option<PathBuf>)>,
-    ) -> Vec<anyhow::Result<(DownloadSummary, Option<ProgressBar>)>> {
+    ) -> Vec<anyhow::Result<DownloadSummary>> {
         let jobs = jobs
             .into_iter()
             .map(|(url, path)| self.default_job(url, path))

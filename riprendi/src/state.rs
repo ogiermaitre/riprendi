@@ -98,6 +98,19 @@ impl DownloadState {
             && self.remote == *remote
     }
 
+    /// Number of bytes in the chunks marked as done.
+    pub fn completed_bytes(&self) -> u64 {
+        self.chunks_completed
+            .iter()
+            .enumerate()
+            .filter(|(_, done)| **done)
+            .map(|(i, _)| {
+                let start = i as u64 * self.chunk_size;
+                (start + self.chunk_size).min(self.total_size) - start
+            })
+            .sum()
+    }
+
     /// End offset of the last chunk marked as done: the partial file must be at least this
     /// long for the completed chunks to still be on disk.
     pub fn completed_end(&self) -> u64 {

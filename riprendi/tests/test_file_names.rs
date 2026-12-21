@@ -38,7 +38,7 @@ async fn test_query_string_is_not_part_of_the_file_name() {
         .retries(0)
         .build()
         .expect("Failed to build session");
-    let (summary, _) = session
+    let summary = session
         .execute(job)
         .await
         .expect("execute should return a summary");
