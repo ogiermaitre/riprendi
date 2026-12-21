@@ -4,6 +4,8 @@ Python bindings for [riprendi](https://github.com/ogiermaitre/riprendi): resumab
 
 See the [riprendi README](https://github.com/ogiermaitre/riprendi/blob/main/riprendi/README.md#how-it-works) for how downloads are resumed, skipped and checked: the behaviour is the same from Python.
 
+The Python API covers part of the Rust one: it downloads URLs to a path or to a file name taken from the URL, and checks `.gz` and `.bz2` files with `verify_formats`. It has no jobs with an output directory and no custom verifiers: use the Rust library for those.
+
 ## Usage
 
 ```python
