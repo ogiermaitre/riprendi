@@ -15,7 +15,8 @@
 //!   global connection limit, chunk size, retries), and the methods that run them.
 //! - [`DownloadJobBuilder`] / [`DownloadJob`]: one download: URL, output path, verifiers.
 //! - [`DownloadSummary`]: the result of a download, with its [`DownloadStatus`].
-//! - [`Verifier`]: trait for content checks ([`GzVerifier`], [`Bz2Verifier`]).
+//! - [`Verifier`]: trait for content checks ([`GzVerifier`], [`Bz2Verifier`]), which report
+//!   their advance through a [`Progress`].
 //!
 //! A download that fails after all its retries is returned as `Ok` with
 //! [`DownloadStatus::Failed`] and the error in [`DownloadSummary::error`]: check the status.
@@ -31,7 +32,7 @@
 //!         .chunk_size(10 * 1024 * 1024) // 10 MiB chunks
 //!         .build()?;
 //!
-//!     let (summary, _progress_bar) = session
+//!     let summary = session
 //!         .download("https://example.com/file.zip".to_string(), None)
 //!         .await?;
 //!     match summary.status {
@@ -48,6 +49,7 @@
 struct ReadmeDoctests;
 
 mod naming;
+mod progress;
 mod session;
 mod state;
 mod task;
@@ -55,8 +57,8 @@ mod verifier;
 
 // Re-exports for convenience
 pub use naming::{file_name_from_url, DEFAULT_FILE_NAME};
+pub use progress::Progress;
 pub use session::{Session, SessionBuilder, SessionLog, DEFAULT_USER_AGENT};
-pub use state::{DownloadState, RemoteIdentity, STATE_VERSION};
 // DownloadTask is internal engine, not for public use.
 pub use task::{DownloadJob, DownloadJobBuilder, DownloadStatus, DownloadSummary};
 pub use verifier::{Bz2Verifier, GzVerifier, LengthVerifier, Verifier, VerifyOutcome};

@@ -84,7 +84,7 @@ async fn main() -> anyhow::Result<()> {
         .show_progress(true)
         .build()?;
 
-    let (summary, _progress_bar) = session
+    let summary = session
         .download("https://example.com/file.zip".to_string(), None)
         .await?;
 
@@ -122,14 +122,14 @@ async fn main() -> anyhow::Result<()> {
         .collect();
 
     for result in session.execute_all(jobs).await {
-        let (summary, _) = result?;
+        let summary = result?;
         println!("{:?} {:?} verified={}", summary.status, summary.file_path, summary.verified);
     }
     Ok(())
 }
 ```
 
-Other verifiers can be written by implementing the `Verifier` trait: `verify` returns `VerifyOutcome::Invalid(reason)` for a file that is not valid, and an error only when the check itself could not run (for example, the file cannot be read).
+Other verifiers can be written by implementing the `Verifier` trait: `verify` returns `VerifyOutcome::Invalid(reason)` for a file that is not valid, and an error only when the check itself could not run (for example, the file cannot be read). It receives a `Progress` to report how much of the file it has checked; `Progress::hidden()` serves when calling a verifier directly.
 
 `SessionLog` gathers summaries into a JSON report, and `file_name_from_url` gives the file name riprendi derives from a URL.
 

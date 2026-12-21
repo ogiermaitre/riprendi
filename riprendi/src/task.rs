@@ -10,6 +10,7 @@ use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::Semaphore;
 
 use crate::naming::file_name_from_url;
+use crate::progress::Progress;
 use crate::state::{DownloadState, RemoteIdentity};
 use crate::verifier::{LengthVerifier, Verifier, VerifyOutcome};
 
@@ -308,7 +309,7 @@ impl DownloadTask {
     /// 3. Decision between segmented vs single-threaded strategy.
     /// 4. Execution of the download loop.
     /// 5. Post-download verification.
-    pub async fn run(self) -> anyhow::Result<(DownloadSummary, Option<ProgressBar>)> {
+    pub async fn run(self) -> anyhow::Result<DownloadSummary> {
         let start_time = std::time::Instant::now();
         let url = self.job.url.clone();
 
@@ -483,7 +484,9 @@ impl DownloadTask {
         // Standard Check: LengthVerifier (Mandatory if content_length known)
         if let Some(expected_len) = content_length {
             let verifier = LengthVerifier::new(expected_len);
-            if let VerifyOutcome::Invalid(reason) = verifier.verify(&output_path, None).await? {
+            if let VerifyOutcome::Invalid(reason) =
+                verifier.verify(&output_path, &Progress::hidden()).await?
+            {
                 // cleanup corrupted file
                 let _ = tokio::fs::remove_file(&output_path).await;
                 anyhow::bail!("Length verification failed: {}", reason);
@@ -496,9 +499,10 @@ impl DownloadTask {
                 pb.set_message("Verifying...");
             }
 
+            let progress = Progress::new(self.pb.clone());
             for verifier in &self.job.verifiers {
                 if let VerifyOutcome::Invalid(reason) =
-                    verifier.verify(&output_path, self.pb.as_ref()).await?
+                    verifier.verify(&output_path, &progress).await?
                 {
                     // cleanup corrupted file
                     let _ = tokio::fs::remove_file(&output_path).await;
@@ -538,18 +542,15 @@ impl DownloadTask {
             }
         }
 
-        Ok((
-            DownloadSummary {
-                file_path: output_path,
-                total_size: content_length,
-                duration,
-                status,
-                verified,
-                retries: 0,
-                error: None,
-            },
-            self.pb,
-        ))
+        Ok(DownloadSummary {
+            file_path: output_path,
+            total_size: content_length,
+            duration,
+            status,
+            verified,
+            retries: 0,
+            error: None,
+        })
     }
 
     /// Performs a simple single-threaded download for non-resumable or small files.

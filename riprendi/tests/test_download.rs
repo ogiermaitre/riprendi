@@ -67,7 +67,7 @@ async fn test_segmented_download() {
     }
 
     let url = format!("{}{}", mock_server.uri(), file_path);
-    let (_summary, _) = session
+    let _summary = session
         .download(url, Some(output_file.clone()))
         .await
         .expect("Download failed");
@@ -124,7 +124,7 @@ async fn test_wikimedia_download() {
         .build();
 
     let start = std::time::Instant::now();
-    let (summary, _) = session.execute(job).await.expect("Download failed");
+    let summary = session.execute(job).await.expect("Download failed");
     println!("Returned Summary: {:?}", summary);
     let duration = start.elapsed();
 
@@ -186,7 +186,7 @@ async fn test_multiple_wikimedia_downloads() {
     println!("Total Batch Download Duration: {:.2?}", duration);
 
     for result in results {
-        let (summary, _pb) = result.expect("One of the downloads failed");
+        let summary = result.expect("One of the downloads failed");
         println!("Summary: {:?}", summary);
 
         // Verify existence
@@ -238,7 +238,7 @@ async fn test_download_with_output_dir() {
     assert_eq!(job.output_path, Some(expected_path.clone()));
 
     // Execute
-    let (summary, _) = session.execute(job).await.expect("Download failed");
+    let summary = session.execute(job).await.expect("Download failed");
 
     assert_eq!(summary.status, riprendi::DownloadStatus::Downloaded);
     assert_eq!(summary.file_path, expected_path);

@@ -30,12 +30,10 @@ async fn serve(server: &MockServer, route: &str, body: &str, calls: u64) {
         .await;
 }
 
-fn summaries(
-    results: Vec<anyhow::Result<(DownloadSummary, Option<indicatif::ProgressBar>)>>,
-) -> Vec<DownloadSummary> {
+fn summaries(results: Vec<anyhow::Result<DownloadSummary>>) -> Vec<DownloadSummary> {
     results
         .into_iter()
-        .map(|r| r.expect("execute_all should return a summary").0)
+        .map(|r| r.expect("execute_all should return a summary"))
         .collect()
 }
 

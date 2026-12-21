@@ -217,12 +217,9 @@ impl Session {
     /// This is the most flexible way to start a download, allowing full control over
     /// verification strategies, output paths, and per-job settings.
     ///
-    /// Returns a tuple containing the [`DownloadSummary`] and an optional [`ProgressBar`]
-    /// (if `show_progress` was enabled).
-    pub async fn execute(
-        &self,
-        job: DownloadJob,
-    ) -> anyhow::Result<(DownloadSummary, Option<ProgressBar>)> {
+    /// A download that fails after all its retries is returned as `Ok`, with
+    /// [`DownloadStatus::Failed`] and the error in the summary: check `summary.status`.
+    pub async fn execute(&self, job: DownloadJob) -> anyhow::Result<DownloadSummary> {
         let pb = if self.show_progress {
             let pb = ProgressBar::new(0); // Will set length later
             pb.set_style(ProgressStyle::default_bar()
@@ -256,7 +253,7 @@ impl Session {
             );
 
             match task.run().await {
-                Ok((mut summary, pb_ret)) => {
+                Ok(mut summary) => {
                     summary.retries = attempts;
 
                     if self.show_summary {
@@ -267,7 +264,7 @@ impl Session {
                         }
                     }
 
-                    return Ok((summary, pb_ret));
+                    return Ok(summary);
                 }
                 Err(e) => {
                     if attempts < max_retries {
@@ -301,7 +298,7 @@ impl Session {
                         // Final failures are reported as `Ok` with `DownloadStatus::Failed`, not `Err`,
                         // so that callers get a summary (retries, error) to log, e.g. in a `SessionLog`.
                         // Callers must check `summary.status`.
-                        return Ok((fail_summary, pb));
+                        return Ok(fail_summary);
                     }
                 }
             }
@@ -318,14 +315,14 @@ impl Session {
     pub async fn execute_all(
         &self,
         jobs: Vec<DownloadJob>,
-    ) -> Vec<anyhow::Result<(DownloadSummary, Option<ProgressBar>)>> {
+    ) -> Vec<anyhow::Result<DownloadSummary>> {
         let conflicts = output_path_conflicts(&jobs);
         let tasks = jobs
             .into_iter()
             .zip(conflicts)
             .map(|(job, conflict)| async move {
                 match conflict {
-                    Some(error) => Ok((self.conflict_summary(&job, error), None)),
+                    Some(error) => Ok(self.conflict_summary(&job, error)),
                     None => self.execute(job).await,
                 }
             });
@@ -363,7 +360,7 @@ impl Session {
         &self,
         url: String,
         output_path: Option<PathBuf>,
-    ) -> anyhow::Result<(DownloadSummary, Option<ProgressBar>)> {
+    ) -> anyhow::Result<DownloadSummary> {
         self.execute(self.default_job(url, output_path)).await
     }
 
@@ -398,7 +395,7 @@ impl Session {
     pub async fn download_all(
         &self,
         jobs: Vec<(String, Option<PathBuf>)>,
-    ) -> Vec<anyhow::Result<(DownloadSummary, Option<ProgressBar>)>> {
+    ) -> Vec<anyhow::Result<DownloadSummary>> {
         let jobs = jobs
             .into_iter()
             .map(|(url, path)| self.default_job(url, path))

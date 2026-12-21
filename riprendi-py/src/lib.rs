@@ -170,7 +170,7 @@ impl PySession {
             .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))?;
 
         match result {
-            Ok((summary, _pb)) => Ok(PyDownloadSummary::from(summary)),
+            Ok(summary) => Ok(PyDownloadSummary::from(summary)),
             Err(e) => Err(PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(
                 e.to_string(),
             )),
@@ -197,7 +197,7 @@ impl PySession {
         let mut py_summaries = Vec::new();
         for res in results {
             match res {
-                Ok((summary, _)) => py_summaries.push(PyDownloadSummary::from(summary)),
+                Ok(summary) => py_summaries.push(PyDownloadSummary::from(summary)),
                 Err(e) => {
                     py_summaries.push(create_fail_summary(e.to_string()));
                 }
@@ -229,7 +229,7 @@ impl PySession {
 
             while let Some(result) = stream.next().await {
                 let summary = match result {
-                    Ok((summary, _)) => PyDownloadSummary::from(summary),
+                    Ok(summary) => PyDownloadSummary::from(summary),
                     Err(e) => create_fail_summary(e.to_string()),
                 };
 

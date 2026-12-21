@@ -44,7 +44,7 @@ async fn test_content_encoding_gzip_is_written_as_served() {
         .retries(0)
         .build()
         .expect("Failed to build session");
-    let (summary, _) = session
+    let summary = session
         .download(format!("{}/page.html", server.uri()), Some(output.clone()))
         .await
         .expect("execute should return a summary");

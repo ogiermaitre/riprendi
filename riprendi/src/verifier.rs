@@ -1,10 +1,11 @@
 use async_compression::tokio::bufread::{BzDecoder, GzipDecoder};
 use async_trait::async_trait;
-use indicatif::ProgressBar;
 use std::path::Path;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, BufReader};
+
+use crate::progress::Progress;
 
 /// The result of a check that could be carried out.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,19 +35,19 @@ pub trait Verifier: Send + Sync {
     ///
     /// # Arguments
     /// * `path` - The path to the file to verify.
-    /// * `pb` - Optional progress bar to update during verification.
-    async fn verify(&self, path: &Path, pb: Option<&ProgressBar>) -> anyhow::Result<VerifyOutcome>;
+    /// * `progress` - Where to report how much of the file has been checked (see [`Progress`]).
+    async fn verify(&self, path: &Path, progress: &Progress) -> anyhow::Result<VerifyOutcome>;
 }
 
-/// A wrapper around an AsyncRead that updates a progress bar.
-pub struct ProgressReader<R> {
+/// A wrapper around an AsyncRead that reports the bytes read to a [`Progress`].
+struct ProgressReader<R> {
     inner: R,
-    pb: Option<ProgressBar>,
+    progress: Progress,
 }
 
 impl<R> ProgressReader<R> {
-    pub fn new(inner: R, pb: Option<ProgressBar>) -> Self {
-        Self { inner, pb }
+    fn new(inner: R, progress: Progress) -> Self {
+        Self { inner, progress }
     }
 }
 
@@ -60,11 +61,9 @@ impl<R: AsyncRead + Unpin> AsyncRead for ProgressReader<R> {
         let poll = Pin::new(&mut self.inner).poll_read(cx, buf);
         let after = buf.filled().len();
 
-        if let Some(pb) = &self.pb {
-            let n = after - before;
-            if n > 0 {
-                pb.inc(n as u64);
-            }
+        let n = after - before;
+        if n > 0 {
+            self.progress.inc(n as u64);
         }
 
         poll
@@ -87,11 +86,7 @@ impl LengthVerifier {
 
 #[async_trait]
 impl Verifier for LengthVerifier {
-    async fn verify(
-        &self,
-        path: &Path,
-        _pb: Option<&ProgressBar>,
-    ) -> anyhow::Result<VerifyOutcome> {
+    async fn verify(&self, path: &Path, _progress: &Progress) -> anyhow::Result<VerifyOutcome> {
         let actual = tokio::fs::metadata(path).await?.len();
         Ok(if actual == self.expected_length {
             VerifyOutcome::Valid
@@ -104,23 +99,20 @@ impl Verifier for LengthVerifier {
     }
 }
 
-/// Opens `path` for decoding: a buffered reader that advances `pb` (reset to the file size
-/// and labelled `message`) as the compressed bytes are read.
+/// Opens `path` for decoding: a buffered reader that advances `progress` (reset to the file
+/// size and labelled `message`) as the compressed bytes are read.
 async fn open_for_decoding(
     path: &Path,
-    pb: Option<&ProgressBar>,
+    progress: &Progress,
     message: &'static str,
 ) -> anyhow::Result<BufReader<ProgressReader<BufReader<tokio::fs::File>>>> {
     let file = tokio::fs::File::open(path).await?;
     let len = file.metadata().await?.len();
-    if let Some(pb) = pb {
-        pb.set_message(message);
-        pb.set_length(len);
-        pb.set_position(0);
-    }
+    progress.set_message(message);
+    progress.set_length(len);
     Ok(BufReader::new(ProgressReader::new(
         BufReader::new(file),
-        pb.cloned(),
+        progress.clone(),
     )))
 }
 
@@ -154,8 +146,8 @@ impl Default for GzVerifier {
 
 #[async_trait]
 impl Verifier for GzVerifier {
-    async fn verify(&self, path: &Path, pb: Option<&ProgressBar>) -> anyhow::Result<VerifyOutcome> {
-        let reader = open_for_decoding(path, pb, "Verifying (Gzip)...").await?;
+    async fn verify(&self, path: &Path, progress: &Progress) -> anyhow::Result<VerifyOutcome> {
+        let reader = open_for_decoding(path, progress, "Verifying (Gzip)...").await?;
         let mut decoder = GzipDecoder::new(reader);
         // By default the decoder stops after the first member and ignores the rest of the file.
         decoder.multiple_members(true);
@@ -183,8 +175,8 @@ impl Default for Bz2Verifier {
 
 #[async_trait]
 impl Verifier for Bz2Verifier {
-    async fn verify(&self, path: &Path, pb: Option<&ProgressBar>) -> anyhow::Result<VerifyOutcome> {
-        let reader = open_for_decoding(path, pb, "Verifying (Bz2)...").await?;
+    async fn verify(&self, path: &Path, progress: &Progress) -> anyhow::Result<VerifyOutcome> {
+        let reader = open_for_decoding(path, progress, "Verifying (Bz2)...").await?;
         let mut decoder = BzDecoder::new(reader);
         // By default the decoder stops after the first stream and ignores the rest of the file.
         decoder.multiple_members(true);

@@ -132,10 +132,10 @@ async fn main() -> anyhow::Result<()> {
         // A download that failed after all retries comes back as `Ok` with status `Failed`;
         // `Err` is only returned for errors outside the download itself.
         let failure = match res {
-            Ok((summary, _)) if summary.status == riprendi::DownloadStatus::Failed => {
+            Ok(summary) if summary.status == riprendi::DownloadStatus::Failed => {
                 Some(summary.error.unwrap_or_else(|| "unknown error".to_string()))
             }
-            Ok((summary, _)) => {
+            Ok(summary) => {
                 // Sum of the sizes of the files obtained, skipped ones included: the summary
                 // does not tell how many bytes were actually transferred.
                 total_bytes += summary.total_size.unwrap_or(0);

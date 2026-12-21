@@ -88,7 +88,7 @@ async fn download(mock: &MockServer, output: &Path) -> DownloadSummary {
         .retries(0)
         .build()
         .expect("Failed to build session");
-    let (summary, _) = session
+    let summary = session
         .download(
             format!("{}{}", mock.uri(), ROUTE),
             Some(output.to_path_buf()),

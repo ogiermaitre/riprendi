@@ -1,7 +1,7 @@
 use async_compression::tokio::write::{BzEncoder, GzipEncoder};
 use riprendi::{
-    Bz2Verifier, DownloadJobBuilder, DownloadStatus, GzVerifier, SessionBuilder, Verifier,
-    VerifyOutcome,
+    Bz2Verifier, DownloadJobBuilder, DownloadStatus, GzVerifier, Progress, SessionBuilder,
+    Verifier, VerifyOutcome,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -22,7 +22,7 @@ async fn test_verify_valid_gz() {
     encoder.shutdown().await.unwrap();
 
     let verifier = GzVerifier::new();
-    let result = verifier.verify(&file_path, None).await;
+    let result = verifier.verify(&file_path, &Progress::hidden()).await;
 
     assert_eq!(result.unwrap(), VerifyOutcome::Valid);
 
@@ -40,7 +40,7 @@ async fn test_verify_invalid_gz() {
     file.write_all(b"This is not a gzip file").await.unwrap();
 
     let verifier = GzVerifier::new();
-    let result = verifier.verify(&file_path, None).await;
+    let result = verifier.verify(&file_path, &Progress::hidden()).await;
 
     // Ok(Invalid) because it's a verification failure, not a system error
     assert!(matches!(result.unwrap(), VerifyOutcome::Invalid(_)));
@@ -133,7 +133,7 @@ async fn test_download_dummy_gz_invalid() {
     let result = session.execute(job).await;
 
     // A final failure is reported as Ok with status Failed, carrying the error.
-    let (summary, _) = result.expect("execute should return a summary");
+    let summary = result.expect("execute should return a summary");
     assert_eq!(summary.status, DownloadStatus::Failed);
     let err = summary
         .error
@@ -193,9 +193,9 @@ async fn verify_bytes(format: &str, name: &str, bytes: &[u8]) -> VerifyOutcome {
     let path = dir.join(format!("{name}.{format}"));
     tokio::fs::write(&path, bytes).await.unwrap();
     let outcome = if format == "gz" {
-        GzVerifier::new().verify(&path, None).await
+        GzVerifier::new().verify(&path, &Progress::hidden()).await
     } else {
-        Bz2Verifier::new().verify(&path, None).await
+        Bz2Verifier::new().verify(&path, &Progress::hidden()).await
     };
     let _ = tokio::fs::remove_dir_all(&dir).await;
     outcome.expect("the check should be carried out")

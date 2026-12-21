@@ -23,7 +23,7 @@ async fn download(url: String, output: &Path) -> DownloadSummary {
         .retries(0)
         .build()
         .expect("Failed to build session");
-    let (summary, _) = session
+    let summary = session
         .download(url, Some(output.to_path_buf()))
         .await
         .expect("execute should return a summary");
