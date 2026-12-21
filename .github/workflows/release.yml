@@ -1,62 +1,149 @@
 name: Release
 
+# A tag `vX.Y.Z` builds the Python wheels and the sdist, then publishes them on PyPI and
+# the `riprendi` crate on crates.io, both through trusted publishing (no stored token).
+# Run by hand (workflow_dispatch), it only builds and tests the wheels: nothing is published.
+
 on:
-  workflow_dispatch:  # Allows you to click "Run workflow" manually
   push:
     tags:
-      - 'v*'          # Triggers on tags like v0.1.0, v0.1.0-beta.1
+      - "v*"
+  workflow_dispatch:
 
 permissions:
   contents: read
-  packages: write     # Required to publish to GitHub Packages
+
+env:
+  CARGO_TERM_COLOR: always
 
 jobs:
-  build:
-    name: Build wheels on ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
-    strategy:
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+  version:
+    name: tag matches the crate versions
+    runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+      # The Python package takes its version from riprendi-py/Cargo.toml.
+      - name: Compare the tag with both crates
+        run: |
+          set -eu
+          versions=$(cargo metadata --no-deps --format-version 1 \
+            | jq -r '.packages[] | select(.name == "riprendi" or .name == "riprendi-py") | "\(.name) \(.version)"')
+          echo "$versions"
+          if [ "$(echo "$versions" | awk '{print $2}' | sort -u | wc -l)" -ne 1 ]; then
+            echo "::error::riprendi and riprendi-py have different versions"
+            exit 1
+          fi
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            version=$(echo "$versions" | awk 'NR == 1 {print $2}')
+            if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+              echo "::error::tag $GITHUB_REF_NAME does not match version $version"
+              exit 1
+            fi
+          fi
 
-      - name: Build wheels
+  wheels:
+    name: wheel (${{ matrix.platform.name }})
+    runs-on: ${{ matrix.platform.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - { name: linux-x86_64, runner: ubuntu-latest, target: x86_64 }
+          # A native ARM runner: no cross-compilation of aws-lc-sys's C code.
+          - { name: linux-aarch64, runner: ubuntu-24.04-arm, target: aarch64 }
+          - { name: macos-x86_64, runner: macos-15-intel, target: x86_64 }
+          - { name: macos-aarch64, runner: macos-latest, target: aarch64 }
+          - { name: windows-x64, runner: windows-latest, target: x64 }
+    steps:
+      - uses: actions/checkout@v7
+      # The oldest Python the abi3 wheel serves: the build uses it, and so does the test.
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.10"
+      - name: Build the wheel
         uses: PyO3/maturin-action@v1
         with:
-          # Important: Tells maturin to look inside the subdirectory
           working-directory: riprendi-py
-          args: --release --out dist
-          sccache: 'true'
+          target: ${{ matrix.platform.target }}
+          args: --release --locked --out dist
           manylinux: auto
-
-      - name: Upload wheels
-        uses: actions/upload-artifact@v4
+      - name: Install and import the wheel
+        shell: bash
+        run: |
+          set -eu
+          python -m venv "$RUNNER_TEMP/venv"
+          if [ -d "$RUNNER_TEMP/venv/Scripts" ]; then bin="$RUNNER_TEMP/venv/Scripts"; else bin="$RUNNER_TEMP/venv/bin"; fi
+          "$bin/python" -m pip install --pre --no-index --find-links riprendi-py/dist riprendi
+          "$bin/python" -c "import riprendi; riprendi.Session(); print('riprendi imports')"
+      - uses: actions/upload-artifact@v7
         with:
-          name: wheels-${{ matrix.os }}
+          name: dist-${{ matrix.platform.name }}
           path: riprendi-py/dist
 
-  publish:
-    name: Publish to GitHub Packages
+  sdist:
+    name: sdist
     runs-on: ubuntu-latest
-    needs: [build]
     steps:
-      - uses: actions/checkout@v4
-      
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - name: Build the sdist
+        uses: PyO3/maturin-action@v1
         with:
-          pattern: wheels-*
+          working-directory: riprendi-py
+          command: sdist
+          args: --out dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist-sdist
+          path: riprendi-py/dist
+
+  pypi:
+    name: publish on PyPI
+    if: github.ref_type == 'tag'
+    needs: [version, wheels, sdist]
+    runs-on: ubuntu-latest
+    # The PyPI trusted publisher is bound to this environment.
+    environment:
+      name: pypi
+      url: https://pypi.org/project/riprendi/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: dist-*
           path: dist
           merge-multiple: true
+      - uses: pypa/gh-action-pypi-publish@release/v1
 
-      - name: Publish to GitHub Packages
-        uses: PyO3/maturin-action@v1
+  crates-io:
+    name: publish on crates.io
+    if: github.ref_type == 'tag'
+    needs: [version, wheels, sdist]
+    runs-on: ubuntu-latest
+    # The crates.io trusted publisher is bound to this environment.
+    environment:
+      name: crates-io
+      url: https://crates.io/crates/riprendi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      # crates.io accepts trusted publishing only for a crate that already exists, so the
+      # first version is published by hand: skip a version that is already there.
+      - name: Is this version already on crates.io?
+        id: published
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          status=$(curl -s -o /dev/null -w '%{http_code}' \
+            -A "riprendi-release (https://github.com/ogiermaitre/riprendi)" \
+            "https://crates.io/api/v1/crates/riprendi/$version")
+          echo "status $status for riprendi $version"
+          if [ "$status" = 200 ]; then echo "exists=true" >> "$GITHUB_OUTPUT"; fi
+      - uses: rust-lang/crates-io-auth-action@v1
+        if: steps.published.outputs.exists != 'true'
+        id: auth
+      - if: steps.published.outputs.exists != 'true'
+        run: cargo publish -p riprendi --locked
         env:
-          MATURIN_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
-          MATURIN_USERNAME: ${{ github.actor }}
-        with:
-          command: upload
-          args: >
-            --non-interactive 
-            --skip-existing 
-            --repository-url https://pypi.pkg.github.com/${{ github.repository_owner }}
-            dist/*
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
