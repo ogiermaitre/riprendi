@@ -1,6 +1,5 @@
 use futures::stream::StreamExt;
 use pyo3::prelude::*;
-use pyo3::IntoPyObjectExt;
 use riprendi_core::SessionBuilder;
 use riprendi_core::{DownloadStatus, DownloadSummary};
 use std::path::PathBuf;
@@ -104,10 +103,10 @@ impl PyDownloadStream {
         slf
     }
 
-    async fn next(&self) -> PyResult<PyObject> {
+    async fn next(&self) -> PyResult<PyDownloadSummary> {
         let mut rx = self.rx.lock().await;
         match rx.recv().await {
-            Some(summary) => Python::with_gil(|py| summary.into_py_any(py)),
+            Some(summary) => Ok(summary),
             None => Err(PyErr::new::<pyo3::exceptions::PyStopAsyncIteration, _>(
                 "stream exhausted",
             )),
