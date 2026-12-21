@@ -38,6 +38,7 @@ class Session:
         show_summary: bool = False,
         verify_formats: bool = False,
         retries: int = 2,
+        force_download: bool = False,  # download again, ignoring existing files and saved states (status Forced)
     ) -> None: ...
     async def download(self, url: str, output_path: Optional[str] = None) -> DownloadSummary:
         """Downloads one file. A failed download returns a summary with status `Failed`."""

@@ -126,7 +126,8 @@ impl PySession {
         show_progress=false,
         show_summary=false,
         verify_formats=false,
-        retries=2
+        retries=2,
+        force_download=false
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -139,6 +140,7 @@ impl PySession {
         show_summary: bool,
         verify_formats: bool,
         retries: u32,
+        force_download: bool,
     ) -> PyResult<Self> {
         let session = SessionBuilder::new()
             .user_agent(user_agent)
@@ -150,6 +152,7 @@ impl PySession {
             .show_summary(show_summary)
             .verify_formats(verify_formats)
             .retries(retries)
+            .force_download(force_download)
             .build()
             .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))?;
 

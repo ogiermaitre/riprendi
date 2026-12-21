@@ -40,6 +40,21 @@ async def main():
 asyncio.run(main())
 ```
 
+## Session parameters
+
+| Parameter | Description | Default |
+|-----------|-------------|---------|
+| `user_agent` | `User-Agent` header. Some servers (Wikimedia) require a contact address in it. | `riprendi/<version>` |
+| `global_max_connections` | Maximum number of concurrent connections, across all downloads. | 10 |
+| `chunk_size` | Chunk size in bytes for segmented downloads. | 5242880 (5 MiB) |
+| `save_state_interval` | Minimum seconds between two saves of the resume state. | 60 |
+| `follow_redirects` | Follow HTTP redirects. | `True` |
+| `show_progress` | Show progress bars on the terminal. | `False` |
+| `show_summary` | Print a summary for each download. | `False` |
+| `verify_formats` | Decode `.gz` and `.bz2` files after download to check their content. | `False` |
+| `retries` | Retries after a failed attempt. | 2 |
+| `force_download` | Download again, ignoring existing files and saved states (status `Forced`). | `False` |
+
 A download that fails after its retries does not raise: its summary has the status `DownloadStatus.Failed` and the reason in `error`. `RuntimeError` is raised only for errors outside the download itself.
 
 ## Building from source
