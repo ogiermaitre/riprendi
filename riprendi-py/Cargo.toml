@@ -13,11 +13,11 @@ name = "_riprendi"
 crate-type = ["cdylib"]
 
 [dependencies]
-pyo3 = { version = "0.23", features = ["extension-module", "experimental-async"] }
+pyo3 = { version = "0.30", features = ["extension-module", "experimental-async", "abi3-py310"] }
 tokio = { version = "1", features = ["full"] }
 riprendi_core = { path = "../riprendi", package = "riprendi", default-features = false }
 futures = "0.3.31"
-pyo3-log = "0.12.4"
+pyo3-log = "0.13.5"
 tracing = { version = "0.1.44", features = ["log"] }
 log = "0.4"
 

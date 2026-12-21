@@ -73,12 +73,12 @@ logging.getLogger("riprendi").setLevel(logging.ERROR)
 
 ## Building from source
 
-The extension is built with [maturin](https://www.maturin.rs). It needs a Rust toolchain and Python 3.10 to 3.13 (PyO3 0.23 does not support 3.14 yet).
+The extension is built with [maturin](https://www.maturin.rs). It needs a Rust toolchain and Python 3.10 or later. The extension uses Python's stable ABI (abi3): one wheel per platform serves every Python version from 3.10.
 
 From the `riprendi-py/` directory:
 
 ```bash
-uv venv --python 3.13
+uv venv
 source .venv/bin/activate
 uv pip install maturin
 

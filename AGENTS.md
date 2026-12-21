@@ -15,4 +15,4 @@ cargo fmt --all
 ```
 
 - `cargo build --workspace` fails to link `riprendi-py` on macOS (Python symbols are resolved at import time): use `-p riprendi` for Rust, and maturin for Python.
-- Python extension, from `riprendi-py/`: `maturin develop` or `maturin build`. PyO3 0.23 supports Python 3.10 to 3.13: pass `-i` with such an interpreter.
+- Python extension, from `riprendi-py/`: `maturin develop` or `maturin build`. The extension uses the stable ABI (abi3): one build serves Python 3.10 and later.
