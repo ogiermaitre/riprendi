@@ -34,7 +34,7 @@ async def main():
     # Or one summary at a time, as each download ends
     stream = await session.download_stream([("https://example.com/c.bz2", None)])
     async for summary in stream:
-        print(summary.file_path, summary.status)
+        print(summary.url, summary.status)
 
 
 asyncio.run(main())
@@ -54,6 +54,8 @@ asyncio.run(main())
 | `verify_formats` | Decode `.gz` and `.bz2` files after download to check their content. | `False` |
 | `retries` | Retries after a failed attempt. | 2 |
 | `force_download` | Download again, ignoring existing files and saved states (status `Forced`). | `False` |
+
+In `download_all` and `download_stream`, two jobs that would write to the same file are not run together: the first one runs, the later ones get the status `Failed`.
 
 A download that fails after its retries does not raise: its summary has the status `DownloadStatus.Failed` and the reason in `error`. `RuntimeError` is raised only for errors outside the download itself.
 
