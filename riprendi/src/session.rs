@@ -294,6 +294,11 @@ impl Session {
     /// A download that fails after all its retries is returned as `Ok`, with
     /// [`DownloadStatus::Failed`] and the error in the summary: check `summary.status`.
     pub async fn execute(&self, job: DownloadJob) -> anyhow::Result<DownloadSummary> {
+        // An invalid header will not become valid: fail at once, without retries.
+        let headers = match crate::task::job_headers(&job) {
+            Ok(headers) => headers,
+            Err(e) => return Ok(self.not_run_summary(&job, format!("{e:#}"))),
+        };
         let pb = if self.show_progress {
             let pb = ProgressBar::new(0); // Will set length later
             pb.set_style(ProgressStyle::default_bar()
@@ -340,6 +345,7 @@ impl Session {
                 self.save_state_interval,
                 self.force_download,
                 tracker.clone(),
+                headers.clone(),
             );
 
             match task.run().await {
@@ -464,14 +470,15 @@ impl Session {
             .zip(conflicts)
             .map(move |(job, conflict)| async move {
                 match conflict {
-                    Some(error) => Ok(self.conflict_summary(&job, error)),
+                    Some(error) => Ok(self.not_run_summary(&job, error)),
                     None => self.execute(job).await,
                 }
             })
     }
 
-    /// The summary of a job that was not run because another job of the batch owns its path.
-    fn conflict_summary(&self, job: &DownloadJob, error: String) -> DownloadSummary {
+    /// The summary of a job that was not run: another job of the batch owns its path, or its
+    /// headers are invalid.
+    fn not_run_summary(&self, job: &DownloadJob, error: String) -> DownloadSummary {
         if self.show_summary {
             let print = || println!("Download Failed: {}", error);
             match &self.multi_progress {
@@ -535,6 +542,7 @@ impl Session {
             url,
             output_path,
             verifiers,
+            headers: Vec::new(),
         }
     }
 

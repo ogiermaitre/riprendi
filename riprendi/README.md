@@ -14,6 +14,7 @@ riprendi is made for large files that must arrive intact: a download that stops 
 - **File names.** Without an explicit output path, the name is the last segment of the URL path, percent-decoded, without the query string (`https://host/data.gz?token=x` gives `data.gz`). A URL with no file name gives `index.html`. In a batch, two downloads that would write to the same file are not run together: the first one runs, the later ones fail.
 - **Stalls.** A request fails when no data arrives for 60 s (`read_timeout`), waiting for the response headers or between two reads of the body, and when a connection cannot be opened in 30 s (`connect_timeout`). The total duration of a request is not limited: a large file may take hours. A stall fails the attempt like any other network error, and the attempt is retried.
 - **Failures.** When the server refuses the file from the first request, nothing is written to disk. A permanent error (`404`, `410`, and other `4xx` except `408` and `429`) fails the download at once, without retries, so that the caller can try another mirror. Network errors, stalls, `408`, `429` and `5xx` (on `HEAD` too) are retried, after a wait: 10 s before the first retry, doubled at each further failure in a row, at most 300 s, and at least the server's `Retry-After` within that maximum. A download fails after 5 failures in a row (`retries`); an attempt that adds completed chunks resets the count, so a long download over a flaky connection fails only when it stops making progress. When an attempt fails, the state is saved first: the chunks completed so far are not downloaded again, by the retry or by the next run.
+- **APIs that redirect to short-lived URLs.** Some APIs (the Wikimedia Enterprise snapshots, for example) take a token in a header and answer every `GET` with a redirect to a signed URL valid for a few seconds. Give riprendi the API URL and the header (`DownloadJobBuilder::header`, `headers=` in Python, `-H` for `rpd`), not a signed URL: the `HEAD` goes to the API, and every chunk request goes to the API too and follows its own redirect, so it always gets a fresh signed URL. `Range` and `If-Range` follow the redirect; `Authorization` and `Cookie` do not when it leads to another host (other headers do). A request already started goes on after its URL expires. Headers never appear in logs, summaries or the saved state, and errors leave out the URLs they concern, since a signed URL is a credential too. A token that expires during a download fails it at once (`401` is permanent), with its state saved: running it again with a new token resumes it.
 - **Connections.** `global_max_connections` bounds the requests in flight across all the downloads of a session, `HEAD` requests included. Without `max_concurrent_downloads`, every download of a batch starts at once and they share the connections, so all the files progress together; with it, downloads start in the order of the batch, a few at a time, and the first ones complete first.
 
 ## Command line: `rpd`
@@ -58,6 +59,7 @@ At the end, `rpd` prints a summary and lists the downloads that failed, with the
 | `--chunk-size <BYTES>` | Chunk size for segmented downloads. | 5242880 (5 MiB) |
 | `--verify` | Decode `.gz` and `.bz2` files after download to check their content. | Off |
 | `-f`, `--force` | Download again, ignoring existing files and saved states. | Off |
+| `-H`, `--header <"NAME: VALUE">` | Extra request header for every request, repeatable (`-H "Authorization: Bearer <token>"`). | |
 | `--hash <ALGO:HEX>` | Expected hash of the file (`md5`, `sha1` or `sha256`), only with a single URL. | |
 | `--retries <N>` | Failures in a row before a download is reported as failed. | 5 |
 | `--retry-wait <SECONDS>` | Wait before the first retry, doubled at each further failure in a row. | 10 |
@@ -137,6 +139,8 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 ```
+
+`DownloadJobBuilder::header(name, value)` adds a request header, such as a token for an API.
 
 `HashVerifier::parse("md5:<hex>")` checks a file against a published checksum. `session.job(url, path)` gives the job `download` would run, with the session's format verifiers, to add one to:
 

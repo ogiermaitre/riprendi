@@ -53,10 +53,15 @@ impl RemoteIdentity {
     }
 
     /// `Last-Modified` parsed as a time, if present and valid.
+    ///
+    /// A date ending in `UTC` instead of `GMT` is accepted: the Wikimedia Enterprise API sends
+    /// `Last-Modified: Tue, 22 Dec 2026 03:45:27 UTC`.
     pub fn last_modified_time(&self) -> Option<SystemTime> {
-        self.last_modified
-            .as_deref()
-            .and_then(|s| httpdate::parse_http_date(s).ok())
+        let value = self.last_modified.as_deref()?;
+        httpdate::parse_http_date(value).ok().or_else(|| {
+            let gmt = format!("{} GMT", value.strip_suffix(" UTC")?);
+            httpdate::parse_http_date(&gmt).ok()
+        })
     }
 }
 
