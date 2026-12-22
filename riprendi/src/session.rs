@@ -301,11 +301,6 @@ impl Session {
     /// A download that fails after all its retries is returned as `Ok`, with
     /// [`DownloadStatus::Failed`] and the error in the summary: check `summary.status`.
     pub async fn execute(&self, job: DownloadJob) -> anyhow::Result<DownloadSummary> {
-        // What is wrong with the job itself will not get better: fail at once, without retries.
-        let headers = match crate::task::check_job(&job).await {
-            Ok(headers) => headers,
-            Err(e) => return Ok(self.not_run_summary(&job, format!("{e:#}"))),
-        };
         let pb = if self.show_progress {
             let pb = ProgressBar::new(0); // Will set length later
             pb.set_style(ProgressStyle::default_bar()
@@ -335,6 +330,18 @@ impl Session {
         let _slot = match &self.download_slots {
             Some(slots) => Some(slots.acquire().await.expect("semaphore never closed")),
             None => None,
+        };
+        // What is wrong with the job itself will not get better: fail at once, without retries.
+        // Checked once the place is taken: the check reads the disk, and downloads that wait for
+        // it before queuing would start out of the batch's order.
+        let headers = match crate::task::check_job(&job).await {
+            Ok(headers) => headers,
+            Err(e) => {
+                if let Some(pb) = &pb {
+                    pb.finish_and_clear();
+                }
+                return Ok(self.not_run_summary(&job, format!("{e:#}")));
+            }
         };
         // Measured across all attempts, so a failure summary reports the time actually spent.
         let start_time = std::time::Instant::now();
