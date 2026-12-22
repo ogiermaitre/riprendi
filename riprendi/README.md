@@ -75,7 +75,7 @@ At the end, `rpd` prints a summary and lists the downloads that failed, with the
 
 ```toml
 [dependencies]
-riprendi = "0.1"
+riprendi = "0.2"
 tokio = { version = "1", features = ["full"] }
 anyhow = "1"
 ```
