@@ -2,7 +2,7 @@ use reqwest::header::{HeaderMap, ETAG, LAST_MODIFIED};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::{Instant, SystemTime};
 
 /// Version of the `.riprendi` file format. A state file with another version is discarded
@@ -231,20 +231,19 @@ impl DownloadState {
     ///
     /// A save goes on in the blocking thread pool even when its future is dropped (a failed
     /// chunk cancels the others), so it may still run while a retry saves the same state.
-    /// Hence one blocking job for the write and the rename, and a temporary file of its own
-    /// for each save: two saves never rename each other's file away.
+    /// Hence one blocking job for the write and the rename, and one save at a time: two saves
+    /// never rename each other's file away. Other processes are kept out by the output lock.
+    ///
+    /// The temporary file always has the same name, so that the one a killed process leaves is
+    /// overwritten by the next save, or deleted with the state.
     pub async fn save_to_file(&mut self, path: &Path) -> anyhow::Result<()> {
-        static SAVES: AtomicU64 = AtomicU64::new(0);
+        static SAVING: Mutex<()> = Mutex::new(());
         let content = serde_json::to_string(self)?;
-        let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
-        tmp_name.push(format!(
-            ".{}-{}.tmp",
-            std::process::id(),
-            SAVES.fetch_add(1, Ordering::Relaxed)
-        ));
-        let tmp_path: PathBuf = path.with_file_name(tmp_name);
+        let tmp_path = temporary_path(path);
         let path = path.to_path_buf();
         tokio::task::spawn_blocking(move || {
+            // The lock guards no data: a save that panicked leaves nothing to distrust.
+            let _saving = SAVING.lock().unwrap_or_else(|e| e.into_inner());
             std::fs::write(&tmp_path, content)?;
             std::fs::rename(&tmp_path, &path)
         })
@@ -252,6 +251,25 @@ impl DownloadState {
         self.last_saved = Instant::now();
         Ok(())
     }
+}
+
+/// Where the state saved at `path` is written before it is renamed.
+fn temporary_path(path: &Path) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".tmp");
+    path.with_file_name(name)
+}
+
+/// Deletes the state saved at `path`, if there is one, and the temporary file of a save that
+/// was killed.
+pub async fn remove_state(path: &Path) -> std::io::Result<()> {
+    for path in [path, &temporary_path(path)] {
+        match tokio::fs::remove_file(path).await {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

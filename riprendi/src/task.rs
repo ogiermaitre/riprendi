@@ -12,11 +12,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncSeekExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Semaphore, SemaphorePermit};
 
+use crate::lock::OutputLock;
 use crate::naming::file_name_from_url;
 use crate::progress::Progress;
-use crate::retry::{HttpStatusError, VerificationFailed};
+use crate::retry::{is_verification_failure, HttpStatusError, VerificationFailed};
 use crate::route::{is_refusal, ChunkRoute, Step};
-use crate::state::{DownloadState, RemoteIdentity, STATE_VERSION};
+use crate::state::{remove_state, DownloadState, RemoteIdentity, STATE_VERSION};
 use crate::verifier::{LengthVerifier, Verifier, VerifyOutcome};
 
 use serde::{Deserialize, Serialize, Serializer};
@@ -265,14 +266,6 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     path.with_file_name(name)
 }
 
-/// Removes the file at `path`, if there is one.
-async fn remove_if_exists(path: &Path) -> std::io::Result<()> {
-    match tokio::fs::remove_file(path).await {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        other => other,
-    }
-}
-
 /// Moves a download that riprendi 0.1 left unfinished to the current layout. That version wrote
 /// straight into the final path: a version 1 state means that the file there is partial.
 async fn migrate_v1_layout(
@@ -428,6 +421,9 @@ pub(crate) struct ResumeTracker {
     /// The file already under the final name failed the checks: it must be downloaded, not
     /// skipped again. It stays there until the new file has passed them.
     pub existing_invalid: bool,
+    /// Held from the first look at the files on disk to the end of the call, waits between the
+    /// attempts included.
+    pub output_lock: Option<OutputLock>,
 }
 
 impl ResumeTracker {
@@ -530,6 +526,65 @@ async fn preallocate(path: &Path, len: u64, truncate: bool) -> anyhow::Result<()
     file.set_len(len).await.context("Failed to set file length")
 }
 
+/// What the server says of the file before the download. Nothing, by default.
+#[derive(Default)]
+struct RemoteFile {
+    len: Option<u64>,
+    accepts_ranges: bool,
+    identity: RemoteIdentity,
+}
+
+/// The files of a download, all in the output directory.
+struct OutputPaths {
+    /// The final path.
+    output: PathBuf,
+    part: PathBuf,
+    state: PathBuf,
+    lock: PathBuf,
+}
+
+impl OutputPaths {
+    fn new(output: PathBuf) -> Self {
+        Self {
+            part: with_suffix(&output, ".part"),
+            state: with_suffix(&output, ".riprendi"),
+            lock: with_suffix(&output, ".riprendi.lock"),
+            output,
+        }
+    }
+}
+
+/// How the file to check came to be on disk.
+enum Fetched {
+    /// Complete in `<file>.part`.
+    Downloaded,
+    /// Under its final name since a previous run.
+    AlreadyThere,
+}
+
+/// Gives the complete `<file>.part` its final name, and deletes the state.
+///
+/// The file first gets the server's modification time, so that the next run can tell that it is
+/// already downloaded (see [`is_already_downloaded`]).
+async fn install(paths: &OutputPaths, remote: &RemoteIdentity) -> anyhow::Result<()> {
+    if let Some(remote_time) = remote.last_modified_time() {
+        let path = paths.part.clone();
+        tokio::task::spawn_blocking(move || {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(path)?
+                .set_modified(remote_time)
+        })
+        .await?
+        .context("Failed to set the file modification time")?;
+    }
+    tokio::fs::rename(&paths.part, &paths.output)
+        .await
+        .context("Failed to rename the downloaded file to its final name")?;
+    remove_state(&paths.state).await?;
+    Ok(())
+}
+
 pub struct DownloadTask {
     pub job: DownloadJob,
     pub client: reqwest::Client,
@@ -537,7 +592,6 @@ pub struct DownloadTask {
     pub concurrency_limit: usize,
     pub chunk_size: u64,
     pub pb: Option<ProgressBar>,
-    pub status_signal: Arc<tokio::sync::Mutex<DownloadStatus>>,
     pub save_state_interval: Duration,
     pub force: bool,
     pub(crate) tracker: Arc<std::sync::Mutex<ResumeTracker>>,
@@ -611,11 +665,6 @@ impl DownloadTask {
             concurrency_limit,
             chunk_size,
             pb,
-            status_signal: Arc::new(tokio::sync::Mutex::new(if force {
-                DownloadStatus::Forced
-            } else {
-                DownloadStatus::Downloaded
-            })),
             save_state_interval,
             force,
             tracker,
@@ -623,279 +672,264 @@ impl DownloadTask {
         }
     }
 
-    /// Executes the download task.
+    /// Executes the download task: one attempt, from the first request to the final name.
     ///
-    /// This method manages the entire download lifecycle:
     /// 1. HEAD request to determine file size and capabilities.
-    /// 2. File pre-allocation and checking existing state.
-    /// 3. Decision between segmented vs single-threaded strategy.
-    /// 4. Execution of the download loop, into `<file>.part`.
-    /// 5. Post-download verification.
-    /// 6. Renaming to the final path: a file there is complete and has passed its checks, even
+    /// 2. Download into `<file>.part`, or nothing if the file is already there.
+    /// 3. Checks.
+    /// 4. Renaming to the final path: a file there is complete and has passed its checks, even
     ///    if the process is killed at any point.
     pub async fn run(self) -> anyhow::Result<DownloadSummary> {
-        let start_time = std::time::Instant::now();
-        let url = self.job.url.clone();
+        let start_time = Instant::now();
+        let remote = self.probe().await?;
+        if let (Some(pb), Some(len)) = (&self.pb, remote.len) {
+            pb.set_length(len);
+        }
 
-        // 1. HEAD request: size, range support and identity of the remote file. It counts
-        // against the connection limit like any other request: a batch of many files must not
-        // open a connection per file at once.
-        let head_resp = {
+        let paths = OutputPaths::new(self.job.resolved_output_path());
+        self.lock_output(&paths).await?;
+        migrate_v1_layout(&paths.output, &paths.part, &paths.state).await?;
+        let skipped = match self.fetch(&remote, &paths).await? {
+            Fetched::Downloaded => false,
+            Fetched::AlreadyThere => {
+                // Nothing is written any more: other processes may check the same file.
+                self.tracker.lock().unwrap().output_lock = None;
+                if let Some(pb) = &self.pb {
+                    pb.finish_with_message("Already downloaded (Verifying...)");
+                }
+                true
+            }
+        };
+        let duration = start_time.elapsed();
+
+        // The `.part` file unless the download was skipped. The state is kept until the checks
+        // pass: a run killed here leaves a complete `.part` file, which the next run only has to
+        // check.
+        let checked_path = if skipped { &paths.output } else { &paths.part };
+        if let Err(e) = self.check(checked_path, remote.len).await {
+            if is_verification_failure(&e) {
+                self.discard_invalid(checked_path, &paths.state, skipped)
+                    .await;
+            }
+            return Err(e);
+        }
+        if !skipped {
+            install(&paths, &remote.identity).await?;
+        }
+        Ok(self.summary(paths.output, remote.len, duration, skipped))
+    }
+
+    /// Asks the server about the file, with a HEAD request: size, range support and identity.
+    async fn probe(&self) -> anyhow::Result<RemoteFile> {
+        // It counts against the connection limit like any other request: a batch of many files
+        // must not open a connection per file at once.
+        let response = {
             let _permit = self.global_semaphore.acquire().await?;
-            send(self.client.head(&url).headers(self.headers.clone()))
-                .await
-                .map_err(reqwest::Error::without_url)
-                .context("Failed HEAD request")?
+            send(
+                self.client
+                    .head(&self.job.url)
+                    .headers(self.headers.clone()),
+            )
+            .await
+            .map_err(reqwest::Error::without_url)
+            .context("Failed HEAD request")?
         };
         // A transient error (408, 429, 5xx) fails the attempt, to be retried: falling back to
         // a single GET would give up the resume of a large file for a passing overload.
-        let head_status = head_resp.status();
-        if head_status.is_server_error()
-            || head_status == StatusCode::REQUEST_TIMEOUT
-            || head_status == StatusCode::TOO_MANY_REQUESTS
+        let status = response.status();
+        if status.is_server_error()
+            || status == StatusCode::REQUEST_TIMEOUT
+            || status == StatusCode::TOO_MANY_REQUESTS
         {
-            return Err(
-                HttpStatusError::new("HEAD request", head_status, head_resp.headers()).into(),
-            );
+            return Err(HttpStatusError::new("HEAD request", status, response.headers()).into());
         }
         // Another error status on HEAD is not fatal: some servers refuse HEAD (405) but serve
         // GET. Its headers describe the error page, not the file, so they are ignored and the
         // download falls back to a single GET, whose status decides.
-        let head_ok = head_status.is_success();
-
-        let content_length = head_resp
-            .headers()
-            .get(CONTENT_LENGTH)
-            .filter(|_| head_ok)
-            .and_then(|val| val.to_str().ok())
-            .and_then(|val| val.parse::<u64>().ok());
-
-        if content_length.is_none() {
-            let warning = if head_ok {
-                "server did not send Content-Length: downloading without resume".to_string()
-            } else {
-                format!(
-                    "HEAD request returned {}: downloading without resume",
-                    head_resp.status()
-                )
-            };
-            self.warn(&warning);
+        if !status.is_success() {
+            self.warn(&format!(
+                "HEAD request returned {status}: downloading without resume"
+            ));
+            return Ok(RemoteFile::default());
         }
 
-        let accept_ranges = head_ok
-            && head_resp
-                .headers()
-                .get(ACCEPT_RANGES)
-                .map(|val| val == "bytes")
-                .unwrap_or(false);
+        let headers = response.headers();
+        let len = headers
+            .get(CONTENT_LENGTH)
+            .and_then(|val| val.to_str().ok())
+            .and_then(|val| val.parse::<u64>().ok());
+        if len.is_none() {
+            self.warn("server did not send Content-Length: downloading without resume");
+        }
+        Ok(RemoteFile {
+            len,
+            accepts_ranges: headers.get(ACCEPT_RANGES).is_some_and(|val| val == "bytes"),
+            identity: RemoteIdentity::from_headers(headers),
+        })
+    }
 
-        let remote = if head_ok {
-            RemoteIdentity::from_headers(head_resp.headers())
-        } else {
-            RemoteIdentity::default()
-        };
+    /// Takes the lock of the output file, unless a previous attempt of this call still holds it.
+    async fn lock_output(&self, paths: &OutputPaths) -> anyhow::Result<()> {
+        let locked = self.tracker.lock().unwrap().output_lock.is_some();
+        if !locked {
+            let lock = OutputLock::acquire(paths.lock.clone()).await?;
+            self.tracker.lock().unwrap().output_lock = Some(lock);
+        }
+        Ok(())
+    }
 
-        // 2. Determine Output Path
-        let output_path = self.job.resolved_output_path();
-        let part_path = with_suffix(&output_path, ".part");
-        let state_path = with_suffix(&output_path, ".riprendi");
-        migrate_v1_layout(&output_path, &part_path, &state_path).await?;
-
-        // 3. Inspect the existing file, without creating or truncating it yet: if the
+    /// Downloads the file into `<file>.part`, in chunks if possible, unless it is already there.
+    async fn fetch(&self, remote: &RemoteFile, paths: &OutputPaths) -> anyhow::Result<Fetched> {
+        // Inspect the existing file, without creating or truncating it yet: if the
         // download fails before any data arrives (e.g. 404), the disk must stay untouched.
-        let existing = match tokio::fs::metadata(&output_path).await {
+        let existing = match tokio::fs::metadata(&paths.output).await {
             Ok(meta) => Some(meta),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(e).context("Failed to read existing file metadata"),
         };
-        if let Some(pb) = &self.pb {
-            if let Some(len) = content_length {
-                pb.set_length(len);
-            }
-        }
-
         // A file already there is the remote one, unless a previous attempt found it invalid.
-        let already_downloaded = !self.force
+        let already_there = !self.force
             && !self.tracker.lock().unwrap().existing_invalid
-            && content_length
-                .is_some_and(|len| is_already_downloaded(existing.as_ref(), len, &remote));
+            && remote
+                .len
+                .is_some_and(|len| is_already_downloaded(existing.as_ref(), len, &remote.identity));
 
-        // 4. Download Strategy Selection
-        match content_length {
-            Some(len) if accept_ranges && len > self.chunk_size => {
-                // STRATEGY: Segmented Download (Multi-thread, Resumable)
-                // Force mode ignores any existing file, and any state a previous run saved.
-                if self.force && !self.tracker.lock().unwrap().state_owned {
-                    remove_if_exists(&state_path).await?;
-                }
-                let state_existed = state_path.exists();
-                let part_size = tokio::fs::metadata(&part_path)
+        match remote.len {
+            Some(len) if remote.accepts_ranges && len > self.chunk_size => {
+                self.fetch_resumable(len, &remote.identity, paths, already_there)
                     .await
-                    .map_or(0, |meta| meta.len());
-                let saved_state = self
-                    .load_resumable_state(&state_path, len, &remote, part_size)
-                    .await?;
-
-                if let Some(state) = saved_state {
-                    // CASE A: the saved state describes this exact download -> resume.
-                    {
-                        let mut tracker = self.tracker.lock().unwrap();
-                        if !tracker.state_owned {
-                            // Left by a previous run: this session resumes it, unless that run
-                            // was killed before it saved anything (nothing to reuse).
-                            tracker.resumed_bytes = state.recorded_bytes();
-                            tracker.high_water = tracker.resumed_bytes;
-                            tracker.resumed = tracker.resumed_bytes > 0;
-                            tracker.state_owned = true;
-                        }
-                    }
-                    preallocate(&part_path, len, false).await?;
-                    let state = Arc::new(tokio::sync::Mutex::new(state));
-                    self.download_segmented_or_single(&part_path, len, state, &state_path)
-                        .await?;
-                } else if !state_existed && already_downloaded {
-                    // CASE B: no state and the file is already the remote one -> skip.
-                    // (A leftover state means that a download meant to replace it was started.)
-                    *self.status_signal.lock().await = DownloadStatus::Skipped;
-                    if let Some(pb) = &self.pb {
-                        pb.finish_with_message("Already downloaded (Verifying...)");
-                    }
-                } else {
-                    // CASE C: fresh start.
-                    // 1. Create & Save Initial State
-                    let mut state =
-                        DownloadState::new(len, self.chunk_size, remote.clone(), self.origin());
-                    state.save_to_file(&state_path).await?;
-                    self.tracker.lock().unwrap().state_owned = true;
-
-                    // 2. Preallocate
-                    preallocate(&part_path, len, true).await?;
-
-                    // 3. Run
-                    let state = Arc::new(tokio::sync::Mutex::new(state));
-                    self.download_segmented_or_single(&part_path, len, state, &state_path)
-                        .await?;
-                }
             }
+            _ if already_there => Ok(Fetched::AlreadyThere),
+            // Small file, or no ranges. No resume: the file is rewritten from scratch by
+            // `download_single`, once the GET response is known to be successful.
             _ => {
-                // FALLBACK / SMALL FILES
-                // Single stream download. No resume: the file is rewritten from scratch by
-                // `download_single`, once the GET response is known to be successful.
-                if already_downloaded {
-                    *self.status_signal.lock().await = DownloadStatus::Skipped;
-                    if let Some(pb) = &self.pb {
-                        pb.finish_with_message("Already downloaded (Verifying...)");
-                    }
-                } else {
-                    self.download_single(&part_path, &state_path).await?;
-                }
+                self.download_single(&paths.part, &paths.state).await?;
+                Ok(Fetched::Downloaded)
             }
         }
+    }
 
-        // 5. Verification, of the `.part` file unless the download was skipped. The state is kept
-        // until the checks pass: a run killed here leaves a complete `.part` file, which the next
-        // run only has to check.
-        let duration = start_time.elapsed();
-        let skipped = *self.status_signal.lock().await == DownloadStatus::Skipped;
-        let checked_path = if skipped { &output_path } else { &part_path };
-        let mut verified = false;
+    /// Downloads a file of `len` bytes in chunks, from the saved state if there is a usable one.
+    async fn fetch_resumable(
+        &self,
+        len: u64,
+        remote: &RemoteIdentity,
+        paths: &OutputPaths,
+        already_there: bool,
+    ) -> anyhow::Result<Fetched> {
+        // Force mode ignores any existing file, and any state a previous run saved.
+        if self.force && !self.tracker.lock().unwrap().state_owned {
+            remove_state(&paths.state).await?;
+        }
+        let state_existed = paths.state.exists();
+        let part_size = tokio::fs::metadata(&paths.part)
+            .await
+            .map_or(0, |meta| meta.len());
+        let saved_state = self
+            .load_resumable_state(&paths.state, len, remote, part_size)
+            .await?;
 
-        // Standard Check: LengthVerifier (Mandatory if content_length known)
-        if let Some(expected_len) = content_length {
-            let verifier = LengthVerifier::new(expected_len);
-            if let VerifyOutcome::Invalid(reason) =
-                verifier.verify(checked_path, &Progress::hidden()).await?
+        let state = if let Some(state) = saved_state {
+            // The saved state describes this exact download -> resume.
             {
-                self.discard_invalid(checked_path, &state_path, skipped)
-                    .await;
-                return Err(VerificationFailed {
-                    check: "Length",
-                    reason,
-                }
-                .into());
-            }
-        }
-
-        // Custom Checks (Gzip, etc.)
-        if !self.job.verifiers.is_empty() {
-            if let Some(pb) = &self.pb {
-                pb.set_message("Verifying...");
-            }
-
-            let progress = Progress::new(self.pb.clone());
-            for verifier in &self.job.verifiers {
-                if let VerifyOutcome::Invalid(reason) =
-                    verifier.verify(checked_path, &progress).await?
-                {
-                    self.discard_invalid(checked_path, &state_path, skipped)
-                        .await;
-                    return Err(VerificationFailed {
-                        check: "Custom",
-                        reason,
-                    }
-                    .into());
+                let mut tracker = self.tracker.lock().unwrap();
+                if !tracker.state_owned {
+                    // Left by a previous run: this session resumes it, unless that run
+                    // was killed before it saved anything (nothing to reuse).
+                    tracker.resumed_bytes = state.recorded_bytes();
+                    tracker.high_water = tracker.resumed_bytes;
+                    tracker.resumed = tracker.resumed_bytes > 0;
+                    tracker.state_owned = true;
                 }
             }
-            verified = true;
-        }
-
-        let mut status = self.status_signal.lock().await.clone();
-        let (resumed, resumed_bytes, discarded_state) = {
-            let tracker = self.tracker.lock().unwrap();
-            (
-                tracker.resumed,
-                tracker.resumed_bytes,
-                tracker.discarded_state.clone(),
-            )
+            preallocate(&paths.part, len, false).await?;
+            state
+        } else if !state_existed && already_there {
+            // No state and the file is already the remote one -> skip.
+            // (A leftover state means that a download meant to replace it was started.)
+            return Ok(Fetched::AlreadyThere);
+        } else {
+            // Fresh start. The state goes first: it never describes the `.part` file of an
+            // older download.
+            let mut state = DownloadState::new(len, self.chunk_size, remote.clone(), self.origin());
+            state.save_to_file(&paths.state).await?;
+            self.tracker.lock().unwrap().state_owned = true;
+            preallocate(&paths.part, len, true).await?;
+            state
         };
-        if resumed && status == DownloadStatus::Downloaded {
-            status = DownloadStatus::Resumed;
-        }
+        let state = Arc::new(tokio::sync::Mutex::new(state));
+        self.download_segmented_or_single(&paths.part, len, state, &paths.state)
+            .await?;
+        Ok(Fetched::Downloaded)
+    }
 
-        // 6. Stamp the file with the server's modification time, so that the next run can tell
-        // it is already downloaded (see `is_already_downloaded`), then give it its final name.
-        if !skipped {
-            if let Some(remote_time) = remote.last_modified_time() {
-                let path = part_path.clone();
-                tokio::task::spawn_blocking(move || {
-                    std::fs::OpenOptions::new()
-                        .write(true)
-                        .open(path)?
-                        .set_modified(remote_time)
-                })
-                .await?
-                .context("Failed to set the file modification time")?;
-            }
-            tokio::fs::rename(&part_path, &output_path)
-                .await
-                .context("Failed to rename the downloaded file to its final name")?;
-            remove_if_exists(&state_path).await?;
+    /// Checks the file at `path`: its length if the server gave it, then the job's verifiers.
+    /// A file that fails is a [`VerificationFailed`] error; the others are about the check itself.
+    async fn check(&self, path: &Path, len: Option<u64>) -> anyhow::Result<()> {
+        let run = |check: &'static str, outcome: VerifyOutcome| match outcome {
+            VerifyOutcome::Invalid(reason) => Err(VerificationFailed { check, reason }),
+            VerifyOutcome::Valid => Ok(()),
+        };
+        if let Some(len) = len {
+            let verifier = LengthVerifier::new(len);
+            run("Length", verifier.verify(path, &Progress::hidden()).await?)?;
         }
-
+        if self.job.verifiers.is_empty() {
+            return Ok(());
+        }
         if let Some(pb) = &self.pb {
-            if verified {
-                pb.finish_with_message("Verified");
-            } else {
-                match status {
-                    DownloadStatus::Forced => pb.finish_with_message("Forced"),
-                    DownloadStatus::Skipped => pb.finish_with_message("Skipped"),
-                    _ => pb.finish_with_message("Downloaded"),
-                }
-            }
+            pb.set_message("Verifying...");
         }
+        let progress = Progress::new(self.pb.clone());
+        for verifier in &self.job.verifiers {
+            run("Custom", verifier.verify(path, &progress).await?)?;
+        }
+        Ok(())
+    }
 
-        Ok(DownloadSummary {
+    /// The summary of a download that succeeded, also shown on the progress bar.
+    fn summary(
+        &self,
+        file_path: PathBuf,
+        total_size: Option<u64>,
+        duration: Duration,
+        skipped: bool,
+    ) -> DownloadSummary {
+        let tracker = self.tracker.lock().unwrap();
+        let status = if skipped {
+            DownloadStatus::Skipped
+        } else if self.force {
+            DownloadStatus::Forced
+        } else if tracker.resumed {
+            DownloadStatus::Resumed
+        } else {
+            DownloadStatus::Downloaded
+        };
+        let verified = !self.job.verifiers.is_empty();
+        if let Some(pb) = &self.pb {
+            pb.finish_with_message(match status {
+                _ if verified => "Verified",
+                DownloadStatus::Forced => "Forced",
+                DownloadStatus::Skipped => "Skipped",
+                _ => "Downloaded",
+            });
+        }
+        DownloadSummary {
             url: self.job.url.clone(),
-            file_path: output_path,
-            total_size: content_length,
+            file_path,
+            total_size,
             duration,
             status,
             verified,
             retries: 0,
-            resumed_bytes: if resumed { resumed_bytes } else { 0 },
-            discarded_state,
+            resumed_bytes: if tracker.resumed {
+                tracker.resumed_bytes
+            } else {
+                0
+            },
+            discarded_state: tracker.discarded_state.clone(),
             error: None,
-        })
+        }
     }
 
     /// Deals with a file that failed a check, so that the next attempt downloads it from scratch.
@@ -909,7 +943,7 @@ impl DownloadTask {
             return;
         }
         let _ = tokio::fs::remove_file(path).await;
-        let _ = tokio::fs::remove_file(state_path).await;
+        let _ = remove_state(state_path).await;
         self.tracker
             .lock()
             .unwrap()
@@ -935,7 +969,7 @@ impl DownloadTask {
                 HttpStatusError::new("GET request", response.status(), response.headers()).into(),
             );
         }
-        remove_if_exists(state_path).await?;
+        remove_state(state_path).await?;
         let result = self.write_body(response, path).await;
         if result.is_err() {
             let _ = tokio::fs::remove_file(path).await;
@@ -1011,7 +1045,7 @@ impl DownloadTask {
             .unwrap()
             .discarded_state
             .get_or_insert(reason);
-        tokio::fs::remove_file(state_path).await?;
+        remove_state(state_path).await?;
         Ok(None)
     }
 
@@ -1048,7 +1082,7 @@ impl DownloadTask {
             Err(e) if e.is::<RangeIgnored>() => {
                 self.warn("server sent the whole file instead of a range (Range ignored, or file changed since the download started): falling back to a single stream");
                 // The partial state no longer describes anything: the file is rewritten whole.
-                remove_if_exists(state_path).await?;
+                remove_state(state_path).await?;
                 self.tracker
                     .lock()
                     .unwrap()

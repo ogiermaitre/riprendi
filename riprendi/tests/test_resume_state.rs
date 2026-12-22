@@ -720,3 +720,39 @@ async fn test_no_resume_on_a_mirror_without_last_modified() {
     assert_discarded(&summary, "does not match");
     let _ = tokio::fs::remove_dir_all(&dir).await;
 }
+
+/// A process killed while it saves its state leaves the temporary file of the save (issue #37).
+#[tokio::test]
+async fn test_temporary_file_of_a_killed_save_is_removed() {
+    let mock = MockServer::start().await;
+    mount(
+        &mock,
+        FileServer {
+            body: BODY,
+            etag: None,
+            last_modified: None,
+        },
+    )
+    .await;
+    // Segmented, then in a single stream: neither leaves anything but the file.
+    for chunk_size in [10, 1000] {
+        let dir = temp_dir("killed_save").await;
+        let output = dir.join("file.bin");
+        std::fs::write(dir.join("file.bin.riprendi.tmp"), "{\"vers").unwrap();
+        let summary = SessionBuilder::new()
+            .chunk_size(chunk_size)
+            .retries(0)
+            .build()
+            .unwrap()
+            .download(format!("{}{}", mock.uri(), ROUTE), Some(output.clone()))
+            .await
+            .unwrap();
+        assert_downloaded(&summary, &output, BODY).await;
+        let names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["file.bin"], "chunk size {chunk_size}");
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+}

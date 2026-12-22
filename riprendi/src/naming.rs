@@ -13,6 +13,9 @@ pub const DEFAULT_FILE_NAME: &str = "index.html";
 /// or NUL, `.`, `..`, or invalid UTF-8) is kept as written in the URL (`a%2Fb`): the name can
 /// never point outside the output directory. An empty segment or an unparsable URL gives
 /// [`DEFAULT_FILE_NAME`].
+///
+/// On Windows, what the system does not allow in a name is changed: `a:b` gives `a%3Ab`, and a
+/// device name gets an underscore (`NUL.txt` gives `_NUL.txt`).
 pub fn file_name_from_url(url: &str) -> String {
     let Ok(parsed) = Url::parse(url) else {
         return DEFAULT_FILE_NAME.to_string();
@@ -23,11 +26,58 @@ pub fn file_name_from_url(url: &str) -> String {
         .and_then(|mut segments| segments.next_back())
         .unwrap_or("");
 
-    match percent_decode_str(raw).decode_utf8() {
+    let name = match percent_decode_str(raw).decode_utf8() {
         Ok(decoded) if is_safe_file_name(&decoded) => decoded.into_owned(),
         _ if is_safe_file_name(raw) => raw.to_string(),
         _ => DEFAULT_FILE_NAME.to_string(),
+    };
+    if cfg!(windows) {
+        windows_file_name(&name)
+    } else {
+        name
     }
+}
+
+/// `name`, changed where Windows would refuse it or take it for something else than a file of the
+/// output directory: `C:x` is a path on another drive, `a:b` a stream of the file `a`, `NUL` a
+/// device whatever its extension, and trailing dots and spaces are dropped.
+///
+/// The characters are percent-encoded, as they would be in a URL.
+fn windows_file_name(name: &str) -> String {
+    let kept = name.trim_end_matches(['.', ' ']).len();
+    let mut safe = String::with_capacity(name.len());
+    for (i, c) in name.char_indices() {
+        if i >= kept || c.is_ascii_control() || r#"<>:"|?*"#.contains(c) {
+            // Only ASCII gets here.
+            safe.push_str(&format!("%{:02X}", c as u32));
+        } else {
+            safe.push(c);
+        }
+    }
+    if is_windows_device(name) {
+        safe.insert(0, '_');
+    }
+    safe
+}
+
+/// Whether Windows takes `name` for a device: a reserved name, in any case, alone or before the
+/// first dot.
+fn is_windows_device(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim_end();
+    let stem = stem.to_ascii_uppercase();
+    if ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"].contains(&stem.as_str()) {
+        return true;
+    }
+    // Windows reads the superscript digits as digits here.
+    ["COM", "LPT"].iter().any(|port| {
+        stem.strip_prefix(port).is_some_and(|number| {
+            let mut chars = number.chars();
+            matches!(
+                (chars.next(), chars.next()),
+                (Some('1'..='9' | '¹' | '²' | '³'), None)
+            )
+        })
+    })
 }
 
 /// A single, non-empty path component that cannot climb out of its directory.
@@ -91,6 +141,35 @@ mod tests {
             "..%2F..%2Fetc"
         );
         assert_eq!(file_name_from_url("https://h/a%00b"), "a%00b");
+    }
+
+    #[test]
+    fn windows_names() {
+        for (name, expected) in [
+            ("file.gz", "file.gz"),
+            ("café 1.csv", "café 1.csv"),
+            ("C:x", "C%3Ax"),
+            ("a:b", "a%3Ab"),
+            ("what?<x>|\"*\n", "what%3F%3Cx%3E%7C%22%2A%0A"),
+            ("name. .", "name%2E%20%2E"),
+            ("NUL", "_NUL"),
+            ("nul.tar.gz", "_nul.tar.gz"),
+            ("NUL .txt", "_NUL .txt"),
+            ("com1.log", "_com1.log"),
+            ("LPT².txt", "_LPT².txt"),
+            ("COM", "COM"),
+            ("COM10", "COM10"),
+            ("console.txt", "console.txt"),
+        ] {
+            assert_eq!(windows_file_name(name), expected);
+        }
+    }
+
+    #[test]
+    fn a_colon_is_encoded_on_windows_only() {
+        let expected = if cfg!(windows) { "a%3Ab" } else { "a:b" };
+        assert_eq!(file_name_from_url("https://h/a:b"), expected);
+        assert_eq!(file_name_from_url("https://h/a%3Ab"), expected);
     }
 
     #[test]

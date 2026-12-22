@@ -49,6 +49,7 @@
 #[doc = include_str!("../README.md")]
 struct ReadmeDoctests;
 
+mod lock;
 mod naming;
 mod progress;
 mod retry;

@@ -1,5 +1,6 @@
 //! When and how long to wait before retrying a failed download.
 
+use crate::lock::AlreadyRunning;
 use reqwest::header::{HeaderMap, RETRY_AFTER};
 use reqwest::StatusCode;
 use std::time::{Duration, SystemTime};
@@ -41,7 +42,8 @@ pub(crate) fn is_permanent_status(status: StatusCode) -> bool {
             && status != StatusCode::TOO_MANY_REQUESTS
 }
 
-/// Whether trying again cannot help: a permanent HTTP status, or a disk that refuses the write.
+/// Whether trying again cannot help: a permanent HTTP status, a disk that refuses the write, or
+/// another download of the same file (it may take hours).
 ///
 /// Errors of the HTTP stack are left out of the second case: a firewall can also answer
 /// "permission denied" to a connection. So is Windows, where a file held open for a moment by
@@ -50,6 +52,9 @@ pub(crate) fn is_permanent(error: &anyhow::Error) -> bool {
     use std::io::ErrorKind::{PermissionDenied, ReadOnlyFilesystem};
     if let Some(status_error) = http_status_error(error) {
         return status_error.is_permanent();
+    }
+    if error.is::<AlreadyRunning>() {
+        return true;
     }
     cfg!(not(windows))
         && !error.chain().any(|e| e.is::<reqwest::Error>())
