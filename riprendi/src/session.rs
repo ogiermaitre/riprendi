@@ -70,6 +70,10 @@ pub struct SessionBuilder {
     force_download: bool,
 }
 
+/// How long an idle connection is kept for reuse. Shorter than the keep-alive timeout of common
+/// servers (5 s for Apache), so that a connection is rarely reused while the server closes it.
+const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(3);
+
 impl Default for SessionBuilder {
     fn default() -> Self {
         Self {
@@ -243,6 +247,7 @@ impl SessionBuilder {
             .redirect(policy)
             .connect_timeout(self.connect_timeout)
             .read_timeout(self.read_timeout)
+            .pool_idle_timeout(POOL_IDLE_TIMEOUT)
             .build()?;
 
         Ok(Session {

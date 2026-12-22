@@ -392,6 +392,23 @@ impl ResumeTracker {
     }
 }
 
+/// Sends `request`, and sends it again at once if the connection closed before any response.
+///
+/// This happens when the server closes a keep-alive connection just as the client reuses it:
+/// nothing is wrong with the server, and failing the attempt would cancel the other chunks and
+/// wait for nothing. Once only: if it happens again, the attempt fails and is retried later.
+/// `HEAD` and `GET` can be repeated safely. Timeouts and failures to connect are not resent.
+async fn send(request: reqwest::RequestBuilder) -> reqwest::Result<reqwest::Response> {
+    let again = request.try_clone();
+    match (request.send().await, again) {
+        (Err(e), Some(again)) if e.is_request() && !e.is_timeout() && !e.is_connect() => {
+            tracing::debug!("connection closed before the response: sending the request again");
+            again.send().await
+        }
+        (result, _) => result,
+    }
+}
+
 /// Opens or creates the file at `path` and gives it `len` bytes, so that segments can be written
 /// at their offsets. `truncate` drops its content first; otherwise it is kept, for a resume.
 async fn preallocate(path: &Path, len: u64, truncate: bool) -> anyhow::Result<()> {
@@ -488,10 +505,7 @@ impl DownloadTask {
         // open a connection per file at once.
         let head_resp = {
             let _permit = self.global_semaphore.acquire().await?;
-            self.client
-                .head(&url)
-                .headers(self.headers.clone())
-                .send()
+            send(self.client.head(&url).headers(self.headers.clone()))
                 .await
                 .map_err(reqwest::Error::without_url)
                 .context("Failed HEAD request")?
@@ -770,11 +784,8 @@ impl DownloadTask {
         // Acquire 1 permit for the whole download
         let _permit = self.global_semaphore.acquire().await?;
 
-        let response = self
-            .client
-            .get(&self.job.url)
-            .headers(self.headers.clone())
-            .send()
+        let request = self.client.get(&self.job.url).headers(self.headers.clone());
+        let response = send(request)
             .await
             .map_err(reqwest::Error::without_url)
             .context("Failed GET request")?;
@@ -980,8 +991,7 @@ impl DownloadTask {
                 if let Some(validator) = &if_range {
                     request = request.header(IF_RANGE, validator.as_str());
                 }
-                let resp = request
-                    .send()
+                let resp = send(request)
                     .await
                     .map_err(reqwest::Error::without_url)
                     .context("Failed to download chunk")?;
