@@ -329,3 +329,22 @@ async fn test_download_with_a_wrong_hash_fails_and_deletes_the_file() {
     assert_eq!(summary.retries, 1);
     assert!(!output.exists());
 }
+
+/// A file that cannot be read is not a corrupt file: the check fails to run, and the file is
+/// not deleted (issue #27). Reading a directory gives such an error on every system.
+#[tokio::test]
+async fn test_read_error_is_not_an_invalid_file() {
+    let dir = std::env::temp_dir();
+    let hidden = Progress::hidden();
+    assert!(GzVerifier::new().verify(&dir, &hidden).await.is_err());
+    assert!(Bz2Verifier::new().verify(&dir, &hidden).await.is_err());
+}
+
+/// An empty file holds no stream at all.
+#[tokio::test]
+async fn test_empty_file_is_invalid() {
+    for format in ["gz", "bz2"] {
+        let outcome = verify_bytes(format, "empty", b"").await;
+        assert!(!outcome.is_valid(), "{format}");
+    }
+}

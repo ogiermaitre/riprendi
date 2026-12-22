@@ -119,10 +119,18 @@ async fn open_for_decoding(
 
 /// Decodes everything `decoder` yields, discarding the output. Any decoding error (corrupted
 /// data, truncated stream, trailing data that is not a valid stream) makes the file invalid.
-async fn decode_all<D: AsyncRead + Unpin>(mut decoder: D, format: &str) -> VerifyOutcome {
+/// An error of the operating system does not: the file could not be read, which says nothing
+/// about its content.
+async fn decode_all<D: AsyncRead + Unpin>(
+    mut decoder: D,
+    format: &str,
+) -> anyhow::Result<VerifyOutcome> {
     match tokio::io::copy(&mut decoder, &mut tokio::io::sink()).await {
-        Ok(_) => VerifyOutcome::Valid,
-        Err(e) => VerifyOutcome::Invalid(format!("invalid {} data: {}", format, e)),
+        Ok(_) => Ok(VerifyOutcome::Valid),
+        Err(e) if e.raw_os_error().is_some() => Err(e.into()),
+        Err(e) => Ok(VerifyOutcome::Invalid(format!(
+            "invalid {format} data: {e}"
+        ))),
     }
 }
 
@@ -152,7 +160,7 @@ impl Verifier for GzVerifier {
         let mut decoder = GzipDecoder::new(reader);
         // By default the decoder stops after the first member and ignores the rest of the file.
         decoder.multiple_members(true);
-        Ok(decode_all(decoder, "gzip").await)
+        decode_all(decoder, "gzip").await
     }
 }
 
@@ -181,7 +189,7 @@ impl Verifier for Bz2Verifier {
         let mut decoder = BzDecoder::new(reader);
         // By default the decoder stops after the first stream and ignores the rest of the file.
         decoder.multiple_members(true);
-        Ok(decode_all(decoder, "bzip2").await)
+        decode_all(decoder, "bzip2").await
     }
 }
 
