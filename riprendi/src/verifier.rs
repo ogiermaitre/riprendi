@@ -1,9 +1,11 @@
-use async_compression::tokio::bufread::{BzDecoder, GzipDecoder};
 use async_trait::async_trait;
+use bzip2::bufread::MultiBzDecoder;
+use flate2::bufread::MultiGzDecoder;
+use std::io::{BufReader, Read};
 use std::path::Path;
-use std::pin::Pin;
-use std::task::{Context, Poll};
-use tokio::io::{AsyncRead, BufReader};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock};
+use tokio::sync::Semaphore;
 
 use crate::progress::Progress;
 
@@ -40,35 +42,72 @@ pub trait Verifier: Send + Sync {
     async fn verify(&self, path: &Path, progress: &Progress) -> anyhow::Result<VerifyOutcome>;
 }
 
-/// A wrapper around an AsyncRead that reports the bytes read to a [`Progress`].
-struct ProgressReader<R> {
-    inner: R,
+/// Limits the checks that run at once, in the whole process, to the number of cores: each one
+/// keeps a core busy. The others wait for their turn.
+static CHECKS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| {
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    Arc::new(Semaphore::new(cores))
+});
+
+/// The file being checked: reading it advances a [`Progress`], and fails once the check is
+/// abandoned, which ends the blocking job.
+struct CheckedFile {
+    file: std::fs::File,
     progress: Progress,
+    abandoned: Arc<AtomicBool>,
 }
 
-impl<R> ProgressReader<R> {
-    fn new(inner: R, progress: Progress) -> Self {
-        Self { inner, progress }
-    }
-}
-
-impl<R: AsyncRead + Unpin> AsyncRead for ProgressReader<R> {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut tokio::io::ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        let before = buf.filled().len();
-        let poll = Pin::new(&mut self.inner).poll_read(cx, buf);
-        let after = buf.filled().len();
-
-        let n = after - before;
-        if n > 0 {
-            self.progress.inc(n as u64);
+impl Read for CheckedFile {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.abandoned.load(Ordering::Relaxed) {
+            return Err(std::io::Error::other("check abandoned"));
         }
-
-        poll
+        let n = self.file.read(buf)?;
+        self.progress.inc(n as u64);
+        Ok(n)
     }
+}
+
+/// Sets its flag when dropped.
+struct AbandonOnDrop(Arc<AtomicBool>);
+
+impl Drop for AbandonOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Runs `check` on the file at `path` in the blocking thread pool: checks are CPU-bound, and
+/// would hold up the downloads if they ran on the async workers. `progress` is labelled `message`
+/// and counts the bytes read. Dropping the future stops the check at its next read.
+async fn run_check<T, F>(
+    path: &Path,
+    progress: &Progress,
+    message: &'static str,
+    check: F,
+) -> anyhow::Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce(CheckedFile) -> std::io::Result<T> + Send + 'static,
+{
+    // Held by the job itself: an abandoned one keeps its place until it has really stopped.
+    let permit = CHECKS.clone().acquire_owned().await?;
+    let abandoned = Arc::new(AtomicBool::new(false));
+    let _guard = AbandonOnDrop(abandoned.clone());
+    let (path, progress) = (path.to_path_buf(), progress.clone());
+    let result = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let file = std::fs::File::open(path)?;
+        progress.set_message(message);
+        progress.set_length(file.metadata()?.len());
+        check(CheckedFile {
+            file,
+            progress,
+            abandoned,
+        })
+    })
+    .await?;
+    Ok(result?)
 }
 
 /// A verifier that strictly matches the file size on disk against an expected value.
@@ -100,44 +139,35 @@ impl Verifier for LengthVerifier {
     }
 }
 
-/// Opens `path` for decoding: a buffered reader that advances `progress` (reset to the file
-/// size and labelled `message`) as the compressed bytes are read.
-async fn open_for_decoding(
-    path: &Path,
-    progress: &Progress,
-    message: &'static str,
-) -> anyhow::Result<BufReader<ProgressReader<BufReader<tokio::fs::File>>>> {
-    let file = tokio::fs::File::open(path).await?;
-    let len = file.metadata().await?.len();
-    progress.set_message(message);
-    progress.set_length(len);
-    Ok(BufReader::new(ProgressReader::new(
-        BufReader::new(file),
-        progress.clone(),
-    )))
+/// Reads `file` in blocks large enough for the reads to cost nothing next to the decoding.
+fn buffered(file: CheckedFile) -> BufReader<CheckedFile> {
+    BufReader::with_capacity(256 << 10, file)
 }
 
 /// Decodes everything `decoder` yields, discarding the output. Any decoding error (corrupted
 /// data, truncated stream, trailing data that is not a valid stream) makes the file invalid.
 /// An error of the operating system does not: the file could not be read, which says nothing
 /// about its content.
-async fn decode_all<D: AsyncRead + Unpin>(
-    mut decoder: D,
-    format: &str,
-) -> anyhow::Result<VerifyOutcome> {
-    match tokio::io::copy(&mut decoder, &mut tokio::io::sink()).await {
-        Ok(_) => Ok(VerifyOutcome::Valid),
-        Err(e) if e.raw_os_error().is_some() => Err(e.into()),
-        Err(e) => Ok(VerifyOutcome::Invalid(format!(
-            "invalid {format} data: {e}"
-        ))),
+fn decode_all(mut decoder: impl Read, format: &str) -> std::io::Result<VerifyOutcome> {
+    let mut buf = vec![0u8; 128 << 10];
+    loop {
+        match decoder.read(&mut buf) {
+            Ok(0) => return Ok(VerifyOutcome::Valid),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) if e.raw_os_error().is_some() => return Err(e),
+            Err(e) => {
+                return Ok(VerifyOutcome::Invalid(format!(
+                    "invalid {format} data: {e}"
+                )))
+            }
+        }
     }
 }
 
 /// A verifier that decompresses a Gzip file to ensure its integrity.
 ///
-/// It streams the whole file through a [`GzipDecoder`] (using `async-compression`) and
-/// discards the output. Every member of a multi-member file is decoded, and data after the
+/// It decodes the whole file and discards the output. Every member of a multi-member file is decoded, and data after the
 /// last member makes the file invalid.
 pub struct GzVerifier;
 
@@ -156,11 +186,11 @@ impl Default for GzVerifier {
 #[async_trait]
 impl Verifier for GzVerifier {
     async fn verify(&self, path: &Path, progress: &Progress) -> anyhow::Result<VerifyOutcome> {
-        let reader = open_for_decoding(path, progress, "Verifying (Gzip)...").await?;
-        let mut decoder = GzipDecoder::new(reader);
-        // By default the decoder stops after the first member and ignores the rest of the file.
-        decoder.multiple_members(true);
-        decode_all(decoder, "gzip").await
+        run_check(path, progress, "Verifying (Gzip)...", |file| {
+            // `GzDecoder` would stop after the first member and ignore the rest of the file.
+            decode_all(MultiGzDecoder::new(buffered(file)), "gzip")
+        })
+        .await
     }
 }
 
@@ -185,11 +215,11 @@ impl Default for Bz2Verifier {
 #[async_trait]
 impl Verifier for Bz2Verifier {
     async fn verify(&self, path: &Path, progress: &Progress) -> anyhow::Result<VerifyOutcome> {
-        let reader = open_for_decoding(path, progress, "Verifying (Bz2)...").await?;
-        let mut decoder = BzDecoder::new(reader);
-        // By default the decoder stops after the first stream and ignores the rest of the file.
-        decoder.multiple_members(true);
-        decode_all(decoder, "bzip2").await
+        run_check(path, progress, "Verifying (Bz2)...", |file| {
+            // `BzDecoder` would stop after the first stream and ignore the rest of the file.
+            decode_all(MultiBzDecoder::new(buffered(file)), "bzip2")
+        })
+        .await
     }
 }
 
@@ -275,10 +305,8 @@ impl HashVerifier {
     }
 }
 
-/// The hex digest of the file at `path`, read in 8 MiB blocks, advancing `progress`.
-fn hash_file<D: sha2::Digest>(path: &Path, progress: &Progress) -> std::io::Result<String> {
-    use std::io::Read;
-    let mut file = std::fs::File::open(path)?;
+/// The hex digest of `file`, read in 8 MiB blocks.
+fn hash_file<D: sha2::Digest>(mut file: CheckedFile) -> std::io::Result<String> {
     let mut hasher = D::new();
     let mut buf = vec![0u8; 8 << 20];
     loop {
@@ -287,7 +315,6 @@ fn hash_file<D: sha2::Digest>(path: &Path, progress: &Progress) -> std::io::Resu
             break;
         }
         hasher.update(&buf[..n]);
-        progress.inc(n as u64);
     }
     Ok(hasher
         .finalize()
@@ -299,21 +326,17 @@ fn hash_file<D: sha2::Digest>(path: &Path, progress: &Progress) -> std::io::Resu
 #[async_trait]
 impl Verifier for HashVerifier {
     async fn verify(&self, path: &Path, progress: &Progress) -> anyhow::Result<VerifyOutcome> {
-        let len = tokio::fs::metadata(path).await?.len();
-        progress.set_message(match self.algorithm {
+        let message = match self.algorithm {
             HashAlgorithm::Md5 => "Verifying (md5)...",
             HashAlgorithm::Sha1 => "Verifying (sha1)...",
             HashAlgorithm::Sha256 => "Verifying (sha256)...",
-        });
-        progress.set_length(len);
-        let (algorithm, path, progress) = (self.algorithm, path.to_path_buf(), progress.clone());
-        // Hashing is CPU-bound: keep it off the async workers.
-        let actual = tokio::task::spawn_blocking(move || match algorithm {
-            HashAlgorithm::Md5 => hash_file::<md5::Md5>(&path, &progress),
-            HashAlgorithm::Sha1 => hash_file::<sha1::Sha1>(&path, &progress),
-            HashAlgorithm::Sha256 => hash_file::<sha2::Sha256>(&path, &progress),
-        })
-        .await??;
+        };
+        let hash = match self.algorithm {
+            HashAlgorithm::Md5 => hash_file::<md5::Md5>,
+            HashAlgorithm::Sha1 => hash_file::<sha1::Sha1>,
+            HashAlgorithm::Sha256 => hash_file::<sha2::Sha256>,
+        };
+        let actual = run_check(path, progress, message, hash).await?;
         Ok(if actual == self.expected {
             VerifyOutcome::Valid
         } else {

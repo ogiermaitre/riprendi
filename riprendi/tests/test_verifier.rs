@@ -348,3 +348,28 @@ async fn test_empty_file_is_invalid() {
         assert!(!outcome.is_valid(), "{format}");
     }
 }
+
+/// Decoding does not run on the async workers: on a runtime with a single thread, other tasks go
+/// on during a check (issue #32).
+#[tokio::test]
+async fn test_a_check_does_not_block_the_runtime() {
+    let path = temp_file(
+        "riprendi_verify_blocking.bz2",
+        &bzip2(&vec![7; 50 << 20]).await,
+    )
+    .await;
+    let verifier = Bz2Verifier::new();
+    let progress = Progress::hidden();
+    let mut check = verifier.verify(&path, &progress);
+    let mut ticks = 0;
+    let outcome = loop {
+        tokio::select! {
+            biased;
+            outcome = &mut check => break outcome.unwrap(),
+            _ = tokio::time::sleep(std::time::Duration::from_millis(1)) => ticks += 1,
+        }
+    };
+    let _ = tokio::fs::remove_file(&path).await;
+    assert!(outcome.is_valid());
+    assert!(ticks > 1, "{ticks} ticks during the check");
+}

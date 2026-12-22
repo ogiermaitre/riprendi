@@ -23,9 +23,10 @@ required-features = ["cli"]
 
 [dependencies]
 anyhow = "1.0.100"
-async-compression = { version = "0.4.37", features = ["tokio", "bzip2", "gzip"] }
 async-trait = "0.1.89"
+bzip2 = "0.6.1"
 clap = { version = "4.5.54", features = ["derive"], optional = true }
+flate2 = "1.1.8"
 futures = "0.3.31"
 httpdate = "1.0.4"
 indicatif = "0.18.3"
@@ -42,4 +43,5 @@ tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.22", optional = true }
 
 [dev-dependencies]
+async-compression = { version = "0.4.37", features = ["tokio", "bzip2", "gzip"] }
 wiremock = "0.6.5"
