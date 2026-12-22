@@ -39,13 +39,33 @@ where
 }
 
 #[pyclass(name = "DownloadStatus", eq, eq_int)]
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 pub enum PyDownloadStatus {
     Downloaded,
     Resumed,
     Skipped,
     Forced,
     Failed,
+}
+
+#[pymethods]
+impl PyDownloadStatus {
+    /// The status without its type, such as `"Downloaded"`.
+    #[getter]
+    fn name(&self) -> &'static str {
+        match self {
+            PyDownloadStatus::Downloaded => "Downloaded",
+            PyDownloadStatus::Resumed => "Resumed",
+            PyDownloadStatus::Skipped => "Skipped",
+            PyDownloadStatus::Forced => "Forced",
+            PyDownloadStatus::Failed => "Failed",
+        }
+    }
+
+    /// The hash of the status number: `eq_int` makes them equal, so their hashes must be too.
+    fn __hash__(&self) -> isize {
+        *self as isize
+    }
 }
 
 impl From<DownloadStatus> for PyDownloadStatus {
@@ -154,8 +174,8 @@ type Headers = Option<std::collections::HashMap<String, String>>;
 /// `(url, output_path, hash)`.
 #[derive(FromPyObject)]
 enum JobArg {
-    WithHash(String, Option<String>, Option<String>),
-    Plain(String, Option<String>),
+    WithHash(String, Option<PathBuf>, Option<String>),
+    Plain(String, Option<PathBuf>),
 }
 
 /// A Python number of seconds as a `Duration`; ValueError if negative or not finite.
@@ -174,11 +194,11 @@ impl PySession {
     fn job(
         &self,
         url: String,
-        output_path: Option<String>,
+        output_path: Option<PathBuf>,
         hash: Option<String>,
         headers: &Headers,
     ) -> PyResult<DownloadJob> {
-        let mut job = self.inner.job(url, output_path.map(PathBuf::from));
+        let mut job = self.inner.job(url, output_path);
         job.headers = headers.clone().unwrap_or_default().into_iter().collect();
         if let Some(hash) = hash {
             let verifier = HashVerifier::parse(&hash)
@@ -265,7 +285,7 @@ impl PySession {
     async fn download(
         &self,
         url: String,
-        output_path: Option<String>,
+        output_path: Option<PathBuf>,
         hash: Option<String>,
         headers: Headers,
     ) -> PyResult<PyDownloadSummary> {
