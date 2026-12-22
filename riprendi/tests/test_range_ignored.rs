@@ -105,3 +105,70 @@ async fn test_short_segment_fails() {
 
     let _ = tokio::fs::remove_dir_all(&dir).await;
 }
+
+/// Serves right-sized chunks, the second one with this body and `Content-Range`.
+async fn download_with_second_chunk(
+    name: &str,
+    body: &str,
+    content_range: &str,
+) -> DownloadSummary {
+    let server = MockServer::start().await;
+    mount_head(&server, "/file.bin").await;
+    for i in 0..5 {
+        let start = i * 10;
+        let end = (start + 9).min(BODY.len() - 1);
+        let right = format!("bytes {start}-{end}/{}", BODY.len());
+        let (body, content_range) = if i == 1 {
+            (body, content_range)
+        } else {
+            (&BODY[start..=end], right.as_str())
+        };
+        Mock::given(method("GET"))
+            .and(header("Range", format!("bytes={start}-{end}").as_str()))
+            .respond_with(
+                ResponseTemplate::new(206)
+                    .insert_header("Content-Range", content_range)
+                    .set_body_string(body),
+            )
+            .mount(&server)
+            .await;
+    }
+    let dir = temp_dir(name).await;
+    let output = dir.join("file.bin");
+    let summary = download(format!("{}/file.bin", server.uri()), &output).await;
+    assert_eq!(
+        output.exists(),
+        summary.status == DownloadStatus::Downloaded
+    );
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    summary
+}
+
+/// The length is right, so only `Content-Range` tells that these are not the bytes requested.
+#[tokio::test]
+async fn test_another_range_of_the_same_length_fails() {
+    let summary = download_with_second_chunk("other", &BODY[20..30], "bytes 20-29/45").await;
+    assert_eq!(summary.status, DownloadStatus::Failed);
+    let err = summary.error.unwrap();
+    assert!(err.contains("another range"), "{err}");
+}
+
+/// Without `ETag` nor `Last-Modified`, the size is the only sign that the file was replaced.
+#[tokio::test]
+async fn test_another_file_size_in_a_chunk_fails() {
+    let summary = download_with_second_chunk("size", &BODY[10..20], "bytes 10-19/46").await;
+    assert_eq!(summary.status, DownloadStatus::Failed);
+    let err = summary.error.unwrap();
+    assert!(err.contains("the file changed"), "{err}");
+}
+
+#[tokio::test]
+async fn test_right_content_range_is_accepted() {
+    let summary = download_with_second_chunk("right", &BODY[10..20], "bytes 10-19/45").await;
+    assert_eq!(
+        summary.status,
+        DownloadStatus::Downloaded,
+        "{:?}",
+        summary.error
+    );
+}

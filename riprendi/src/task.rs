@@ -2,7 +2,8 @@ use anyhow::Context;
 use futures::stream::{self, StreamExt};
 use indicatif::ProgressBar;
 use reqwest::header::{
-    HeaderMap, HeaderName, HeaderValue, ACCEPT_RANGES, CONTENT_LENGTH, IF_RANGE, RANGE,
+    HeaderMap, HeaderName, HeaderValue, ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, IF_RANGE,
+    RANGE,
 };
 use reqwest::StatusCode;
 use std::path::{Path, PathBuf};
@@ -469,6 +470,51 @@ async fn send(request: reqwest::RequestBuilder) -> reqwest::Result<reqwest::Resp
         }
         (result, _) => result,
     }
+}
+
+/// Checks that a `206` response carries bytes `start` to `end` of a file of `total` bytes,
+/// according to its `Content-Range`.
+///
+/// The header is compared when it can be read: some servers leave it out. A range that stops
+/// before `end` is allowed (RFC 9110, 15.3.7): what it holds is kept, and the rest is asked again.
+fn check_content_range(
+    headers: &HeaderMap,
+    start: u64,
+    end: u64,
+    total: u64,
+) -> anyhow::Result<()> {
+    let Some(value) = headers.get(CONTENT_RANGE).and_then(|v| v.to_str().ok()) else {
+        return Ok(());
+    };
+    let Some((first, last, size)) = parse_content_range(value) else {
+        tracing::debug!(value, "unreadable Content-Range ignored");
+        return Ok(());
+    };
+    anyhow::ensure!(
+        first == start && last <= end,
+        "the server sent another range than the one requested: asked for bytes {start}-{end}, got {value:?}"
+    );
+    anyhow::ensure!(
+        size.is_none_or(|size| size == total),
+        "the file changed on the server: expected {total} bytes, got {value:?}"
+    );
+    Ok(())
+}
+
+/// Reads `bytes <first>-<last>/<size>`. The size is `None` when the server gives `*`.
+fn parse_content_range(value: &str) -> Option<(u64, u64, Option<u64>)> {
+    let (unit, rest) = value.trim().split_once(' ')?;
+    let (range, size) = rest.split_once('/')?;
+    let (first, last) = range.split_once('-')?;
+    let size = match size.trim() {
+        "*" => None,
+        size => Some(size.parse().ok()?),
+    };
+    unit.eq_ignore_ascii_case("bytes").then_some((
+        first.trim().parse().ok()?,
+        last.trim().parse().ok()?,
+        size,
+    ))
 }
 
 /// Opens or creates the file at `path` and gives it `len` bytes, so that segments can be written
@@ -1012,7 +1058,8 @@ impl DownloadTask {
         }
     }
 
-    /// Requests one chunk, and returns its `206` response with the connection permit it uses.
+    /// Requests bytes `start` to `end` of a file of `total` bytes, and returns the `206` response
+    /// with the connection permit it uses.
     ///
     /// The first chunk asks the job's URL. If that redirects, the others go straight to the URL
     /// it led to, until it is refused (a signed URL expires): one chunk then asks the job's URL
@@ -1020,7 +1067,8 @@ impl DownloadTask {
     async fn request_chunk(
         &self,
         route: &ChunkRoute,
-        range: &str,
+        (start, end): (u64, u64),
+        total: u64,
         if_range: Option<&str>,
     ) -> anyhow::Result<(reqwest::Response, SemaphorePermit<'_>)> {
         let mut permit = self.global_semaphore.acquire().await?;
@@ -1043,7 +1091,7 @@ impl DownloadTask {
                     (request.headers(target.headers.clone()), Some(target))
                 }
             };
-            let mut request = request.header(RANGE, range);
+            let mut request = request.header(RANGE, format!("bytes={start}-{end}"));
             // If the file changed since the download started, the server then answers 200
             // with the whole new file instead of a range of it (handled as `RangeIgnored`).
             if let Some(validator) = if_range {
@@ -1058,6 +1106,7 @@ impl DownloadTask {
             // writing it at the chunk's offset would corrupt the following segments.
             match (resp.status(), target) {
                 (StatusCode::PARTIAL_CONTENT, _) => {
+                    check_content_range(resp.headers(), start, end, total)?;
                     if matches!(step, Step::Ask) {
                         route.answered(&self.job.url, &self.headers, resp.url());
                     }
@@ -1134,10 +1183,9 @@ impl DownloadTask {
                 }
 
                 let start = start + already_received;
-                let range = format!("bytes={}-{}", start, end);
                 // The permit is held until the chunk is written.
                 let (resp, _permit) = self
-                    .request_chunk(route, &range, if_range.as_deref())
+                    .request_chunk(route, (start, end), total_len, if_range.as_deref())
                     .await?;
 
                 // Each segment opens its own handle, so segments write at their offsets independently.
@@ -1286,6 +1334,33 @@ mod tests {
         file.write(b"678").await.unwrap();
         assert!(file.flush().await.is_err());
         assert_eq!(file.written, 5);
+    }
+
+    #[test]
+    fn content_range_is_compared_with_the_request() {
+        let check = |value: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(CONTENT_RANGE, HeaderValue::from_str(value).unwrap());
+            check_content_range(&headers, 10, 19, 45)
+        };
+        for accepted in [
+            "bytes 10-19/45",
+            "Bytes 10-19/45",
+            "bytes 10-19/*",
+            "bytes 10-14/45",
+            "10-19",
+        ] {
+            assert!(check(accepted).is_ok(), "{accepted}");
+        }
+        for refused in [
+            "bytes 0-9/45",
+            "bytes 11-19/45",
+            "bytes 10-20/45",
+            "bytes 10-19/46",
+        ] {
+            assert!(check(refused).is_err(), "{refused}");
+        }
+        assert!(check_content_range(&HeaderMap::new(), 10, 19, 45).is_ok());
     }
 
     #[test]
