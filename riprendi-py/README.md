@@ -83,7 +83,7 @@ asyncio.run(main())
 
 In `download_all` and `download_stream`, two jobs that would write to the same file are not run together: the first one runs, the later ones get the status `Failed`.
 
-A download that fails after its retries does not raise: its summary has the status `DownloadStatus.Failed` and the reason in `error`. `RuntimeError` is raised only for errors outside the download itself. A permanent error (404, 410, other 4xx except 408 and 429) fails at once, without retries: a caller can then try another mirror.
+A download that fails after its retries does not raise: its summary has the status `DownloadStatus.Failed` and the reason in `error`. `RuntimeError` is raised only for errors outside the download itself. A permanent error (404, 410, other 4xx except 408 and 429) fails at once, without retries: a caller can then try another mirror. So do an invalid URL and an output directory that does not exist.
 
 ## Warnings
 

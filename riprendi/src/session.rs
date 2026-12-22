@@ -10,7 +10,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::Semaphore;
 
 use crate::naming::file_name_from_url;
-use crate::retry::{http_status_error, is_verification_failure, RetryPolicy};
+use crate::retry::{http_status_error, is_permanent, is_verification_failure, RetryPolicy};
 
 /// User-Agent sent when none is configured: `riprendi/<version>`.
 pub const DEFAULT_USER_AGENT: &str = concat!("riprendi/", env!("CARGO_PKG_VERSION"));
@@ -184,7 +184,8 @@ impl SessionBuilder {
     ///
     /// An attempt that adds completed chunks to the saved state resets the count: a long
     /// download over a flaky connection fails only when it stops making progress. Permanent
-    /// errors (404, 410 and other 4xx except 408 and 429) are not retried.
+    /// errors (404, 410 and other 4xx except 408 and 429, a redirect that is not followed, an
+    /// invalid URL, an output directory that is missing or not writable) are not retried.
     pub fn retries(mut self, retries: u32) -> Self {
         self.retries = retries;
         self
@@ -300,8 +301,8 @@ impl Session {
     /// A download that fails after all its retries is returned as `Ok`, with
     /// [`DownloadStatus::Failed`] and the error in the summary: check `summary.status`.
     pub async fn execute(&self, job: DownloadJob) -> anyhow::Result<DownloadSummary> {
-        // An invalid header will not become valid: fail at once, without retries.
-        let headers = match crate::task::job_headers(&job) {
+        // What is wrong with the job itself will not get better: fail at once, without retries.
+        let headers = match crate::task::check_job(&job).await {
             Ok(headers) => headers,
             Err(e) => return Ok(self.not_run_summary(&job, format!("{e:#}"))),
         };
@@ -369,9 +370,8 @@ impl Session {
                     return Ok(summary);
                 }
                 Err(e) => {
-                    let status_error = http_status_error(&e);
-                    let permanent = status_error.is_some_and(|s| s.is_permanent());
-                    let retry_after = status_error.and_then(|s| s.retry_after);
+                    let permanent = is_permanent(&e);
+                    let retry_after = http_status_error(&e).and_then(|s| s.retry_after);
                     let progressed = std::mem::take(&mut tracker.lock().unwrap().progressed);
                     let give_up = if is_verification_failure(&e) {
                         // A complete file that fails its checks is not progress. It is
@@ -483,7 +483,7 @@ impl Session {
     }
 
     /// The summary of a job that was not run: another job of the batch owns its path, or its
-    /// headers are invalid.
+    /// URL, headers or output path cannot be used.
     fn not_run_summary(&self, job: &DownloadJob, error: String) -> DownloadSummary {
         if self.show_summary {
             let print = || println!("Download Failed: {}", error);

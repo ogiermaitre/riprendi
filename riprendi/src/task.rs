@@ -315,7 +315,8 @@ impl DownloadJobBuilder {
 
     /// Set an explicit output directory.
     ///
-    /// The filename will be automatically derived from the URL and appended to this directory.
+    /// The filename will be automatically derived from the URL and appended to this directory,
+    /// which must exist.
     /// If `output_path` is also set, this value is ignored (and a warning is printed).
     pub fn output_dir(mut self, path: impl Into<PathBuf>) -> Self {
         self.output_dir = Some(path.into());
@@ -436,13 +437,42 @@ pub struct DownloadTask {
     pub save_state_interval: Duration,
     pub force: bool,
     pub(crate) tracker: Arc<std::sync::Mutex<ResumeTracker>>,
-    /// The job's headers, checked (see [`job_headers`]).
+    /// The job's headers, checked (see [`check_job`]).
     pub(crate) headers: HeaderMap,
+}
+
+/// Checks what can be checked of a job before any request, and returns its headers: the URL can
+/// be requested, and the output path can receive a file.
+pub(crate) async fn check_job(job: &DownloadJob) -> anyhow::Result<HeaderMap> {
+    let url = reqwest::Url::parse(&job.url).map_err(|e| anyhow::anyhow!("invalid URL: {e}"))?;
+    anyhow::ensure!(
+        matches!(url.scheme(), "http" | "https"),
+        "invalid URL: {}:// is not supported, only http:// and https://",
+        url.scheme()
+    );
+
+    let path = job.resolved_output_path();
+    // The final rename would fail, after the whole download.
+    if tokio::fs::metadata(&path).await.is_ok_and(|m| m.is_dir()) {
+        anyhow::bail!("{} is a directory", path.display());
+    }
+    // An empty parent is the current directory. Other errors than a missing directory (a network
+    // share that does not answer) may pass: the download will tell.
+    if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+        match tokio::fs::metadata(dir).await {
+            Ok(meta) if !meta.is_dir() => anyhow::bail!("{} is not a directory", dir.display()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                anyhow::bail!("output directory {} does not exist", dir.display())
+            }
+            _ => {}
+        }
+    }
+    job_headers(job)
 }
 
 /// The job's headers as a `HeaderMap`, or the error naming the invalid one (its value is not
 /// shown: it may be a secret).
-pub(crate) fn job_headers(job: &DownloadJob) -> anyhow::Result<HeaderMap> {
+fn job_headers(job: &DownloadJob) -> anyhow::Result<HeaderMap> {
     let mut map = HeaderMap::new();
     for (name, value) in &job.headers {
         let header_name = HeaderName::from_bytes(name.as_bytes())
@@ -574,11 +604,6 @@ impl DownloadTask {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(e).context("Failed to read existing file metadata"),
         };
-        // The final rename would fail, after the whole download.
-        if existing.as_ref().is_some_and(|meta| meta.is_dir()) {
-            anyhow::bail!("{} is a directory", output_path.display());
-        }
-
         if let Some(pb) = &self.pb {
             if let Some(len) = content_length {
                 pb.set_length(len);
