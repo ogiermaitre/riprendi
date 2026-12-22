@@ -30,6 +30,9 @@ python-source = "python"
 
 [dependency-groups]
 dev = [
+    "maturin>=1.17.0",
+    "mypy>=2.5.0",
+    "pytest>=9.2.0",
     "ruff>=0.14.14",
 ]
 

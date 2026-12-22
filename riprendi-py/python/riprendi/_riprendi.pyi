@@ -1,16 +1,27 @@
-from typing import Dict, List, Optional, Tuple, Union
-from enum import Enum
+from os import PathLike
+from typing import ClassVar, Dict, List, Optional, Tuple, Union, final
 
+__all__ = ["DownloadStatus", "DownloadSummary", "DownloadStream", "Session"]
+
+_Path = Union[str, PathLike[str]]
 # (url, output_path) or (url, output_path, hash)
-Job = Union[Tuple[str, Optional[str]], Tuple[str, Optional[str], Optional[str]]]
+_Job = Union[Tuple[str, Optional[_Path]], Tuple[str, Optional[_Path], Optional[str]]]
 
-class DownloadStatus(Enum):
-    Downloaded = ...
-    Resumed = ...
-    Skipped = ...
-    Forced = ...
-    Failed = ...
+@final
+class DownloadStatus:
+    """One of the five statuses below. Not an `enum.Enum`: it cannot be iterated or called."""
 
+    Downloaded: ClassVar[DownloadStatus]
+    Resumed: ClassVar[DownloadStatus]
+    Skipped: ClassVar[DownloadStatus]
+    Forced: ClassVar[DownloadStatus]
+    Failed: ClassVar[DownloadStatus]
+    @property
+    def name(self) -> str: ...  # "Downloaded", ...
+    def __hash__(self) -> int: ...
+    def __int__(self) -> int: ...
+
+@final
 class DownloadSummary:
     url: str  # the job's URL, as given
     file_path: str
@@ -23,6 +34,7 @@ class DownloadSummary:
     discarded_state: Optional[str]  # why a saved state was discarded, if one was
     error: Optional[str]
 
+@final
 class DownloadStream:
     """Async iterator over the summaries of `Session.download_stream`, in completion order."""
 
@@ -30,9 +42,10 @@ class DownloadStream:
     async def __anext__(self) -> DownloadSummary: ...
     async def next(self) -> DownloadSummary: ...
 
+@final
 class Session:
-    def __init__(
-        self,
+    def __new__(
+        cls,
         user_agent: str = ...,  # "riprendi/<version>"
         global_max_connections: int = 10,
         chunk_size: int = 5242880,
@@ -48,11 +61,11 @@ class Session:
         connect_timeout: float = 30.0,  # seconds to open a connection
         read_timeout: float = 60.0,  # seconds without data before the attempt fails
         max_concurrent_downloads: int = 0,  # downloads of a batch in progress at once; 0: no limit
-    ) -> None: ...
+    ) -> Session: ...
     async def download(
         self,
         url: str,
-        output_path: Optional[str] = None,
+        output_path: Optional[_Path] = None,
         hash: Optional[str] = None,
         headers: Optional[Dict[str, str]] = None,
     ) -> DownloadSummary:
@@ -63,7 +76,7 @@ class Session:
         """
 
     async def download_all(
-        self, jobs: List[Job], headers: Optional[Dict[str, str]] = None
+        self, jobs: List[_Job], headers: Optional[Dict[str, str]] = None
     ) -> List[DownloadSummary]:
         """Downloads `(url, output_path)` or `(url, output_path, hash)` jobs concurrently;
         summaries in the order of `jobs`.
@@ -72,7 +85,7 @@ class Session:
         """
 
     async def download_stream(
-        self, jobs: List[Job], headers: Optional[Dict[str, str]] = None
+        self, jobs: List[_Job], headers: Optional[Dict[str, str]] = None
     ) -> DownloadStream:
         """Like `download_all`, but yields each summary as soon as its download ends.
 
