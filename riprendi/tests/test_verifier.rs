@@ -314,6 +314,8 @@ async fn test_download_with_a_wrong_hash_fails_and_deletes_the_file() {
     assert_eq!(summary.status, DownloadStatus::Downloaded);
     assert!(summary.verified);
 
+    // A download that fails keeps the file it was to replace: start without one.
+    std::fs::remove_file(&output).unwrap();
     let bad = DownloadJobBuilder::new(format!("{}/data.bin", mock_server.uri()))
         .output_path(output.clone())
         .add_verifier(Arc::new(

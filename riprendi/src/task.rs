@@ -14,7 +14,7 @@ use tokio::sync::Semaphore;
 use crate::naming::file_name_from_url;
 use crate::progress::Progress;
 use crate::retry::{HttpStatusError, VerificationFailed};
-use crate::state::{DownloadState, RemoteIdentity};
+use crate::state::{DownloadState, RemoteIdentity, STATE_VERSION};
 use crate::verifier::{LengthVerifier, Verifier, VerifyOutcome};
 
 use serde::{Deserialize, Serialize, Serializer};
@@ -212,6 +212,53 @@ impl DownloadJob {
     }
 }
 
+/// `path` with `suffix` added to its file name: `dir/a.gz` and `.part` give `dir/a.gz.part`.
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(suffix);
+    path.with_file_name(name)
+}
+
+/// Removes the file at `path`, if there is one.
+async fn remove_if_exists(path: &Path) -> std::io::Result<()> {
+    match tokio::fs::remove_file(path).await {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
+}
+
+/// Moves a download that riprendi 0.1 left unfinished to the current layout. That version wrote
+/// straight into the final path: a version 1 state means that the file there is partial.
+async fn migrate_v1_layout(
+    output_path: &Path,
+    part_path: &Path,
+    state_path: &Path,
+) -> anyhow::Result<()> {
+    // For a file name without extension, 0.1 named the state `<file>..riprendi`.
+    let mut old_state_path = state_path.to_path_buf();
+    if !state_path.exists() && output_path.extension().is_none() {
+        old_state_path = with_suffix(output_path, "..riprendi");
+    }
+    // An unreadable state is dealt with (discarded) when the download loads it.
+    let Ok(Some(mut state)) = DownloadState::load_from_file(&old_state_path).await else {
+        return Ok(());
+    };
+    if state.version != 1 {
+        return Ok(());
+    }
+    if output_path.exists() {
+        tokio::fs::rename(output_path, part_path)
+            .await
+            .context("Failed to rename the partial file")?;
+    }
+    state.version = STATE_VERSION;
+    state.save_to_file(state_path).await?;
+    if old_state_path != state_path {
+        tokio::fs::remove_file(&old_state_path).await?;
+    }
+    Ok(())
+}
+
 impl std::fmt::Debug for DownloadJob {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DownloadJob")
@@ -333,6 +380,31 @@ pub(crate) struct ResumeTracker {
     pub progressed: bool,
 }
 
+impl ResumeTracker {
+    /// The bytes of the previous run are not reused after all, for `reason`.
+    fn forget_resume(&mut self, reason: &str) {
+        if self.resumed {
+            self.resumed = false;
+            self.resumed_bytes = 0;
+            self.discarded_state
+                .get_or_insert_with(|| reason.to_string());
+        }
+    }
+}
+
+/// Opens or creates the file at `path` and gives it `len` bytes, so that segments can be written
+/// at their offsets. `truncate` drops its content first; otherwise it is kept, for a resume.
+async fn preallocate(path: &Path, len: u64, truncate: bool) -> anyhow::Result<()> {
+    let file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(truncate)
+        .open(path)
+        .await
+        .context("Failed to open file")?;
+    file.set_len(len).await.context("Failed to set file length")
+}
+
 pub struct DownloadTask {
     pub job: DownloadJob,
     pub client: reqwest::Client,
@@ -403,8 +475,10 @@ impl DownloadTask {
     /// 1. HEAD request to determine file size and capabilities.
     /// 2. File pre-allocation and checking existing state.
     /// 3. Decision between segmented vs single-threaded strategy.
-    /// 4. Execution of the download loop.
+    /// 4. Execution of the download loop, into `<file>.part`.
     /// 5. Post-download verification.
+    /// 6. Renaming to the final path: a file there is complete and has passed its checks, even
+    ///    if the process is killed at any point.
     pub async fn run(self) -> anyhow::Result<DownloadSummary> {
         let start_time = std::time::Instant::now();
         let url = self.job.url.clone();
@@ -472,6 +546,9 @@ impl DownloadTask {
 
         // 2. Determine Output Path
         let output_path = self.job.resolved_output_path();
+        let part_path = with_suffix(&output_path, ".part");
+        let state_path = with_suffix(&output_path, ".riprendi");
+        migrate_v1_layout(&output_path, &part_path, &state_path).await?;
 
         // 3. Inspect the existing file, without creating or truncating it yet: if the
         // download fails before any data arrives (e.g. 404), the disk must stay untouched.
@@ -480,7 +557,10 @@ impl DownloadTask {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(e).context("Failed to read existing file metadata"),
         };
-        let current_file_size = existing.as_ref().map_or(0, |meta| meta.len());
+        // The final rename would fail, after the whole download.
+        if existing.as_ref().is_some_and(|meta| meta.is_dir()) {
+            anyhow::bail!("{} is a directory", output_path.display());
+        }
 
         if let Some(pb) = &self.pb {
             if let Some(len) = content_length {
@@ -492,31 +572,16 @@ impl DownloadTask {
         match content_length {
             Some(len) if accept_ranges && len > self.chunk_size => {
                 // STRATEGY: Segmented Download (Multi-thread, Resumable)
-                // HEAD succeeded with a size and range support: the file can be created now.
-                let mut file = tokio::fs::OpenOptions::new()
-                    .write(true)
-                    .create(true)
-                    .truncate(false) // keep existing data for resume
-                    .open(&output_path)
-                    .await
-                    .context("Failed to open file")?;
-
-                let state_path = output_path.with_extension(format!(
-                    "{}{}",
-                    output_path
-                        .extension()
-                        .map(|e| e.to_string_lossy())
-                        .unwrap_or_default(),
-                    ".riprendi"
-                ));
-
-                // Force mode ignores any saved state and any existing file.
-                if self.force && state_path.exists() {
-                    tokio::fs::remove_file(&state_path).await?;
+                // Force mode ignores any existing file, and any state a previous run saved.
+                if self.force && !self.tracker.lock().unwrap().state_owned {
+                    remove_if_exists(&state_path).await?;
                 }
                 let state_existed = state_path.exists();
+                let part_size = tokio::fs::metadata(&part_path)
+                    .await
+                    .map_or(0, |meta| meta.len());
                 let saved_state = self
-                    .load_resumable_state(&state_path, len, &remote, current_file_size)
+                    .load_resumable_state(&state_path, len, &remote, part_size)
                     .await?;
 
                 if let Some(state) = saved_state {
@@ -531,31 +596,22 @@ impl DownloadTask {
                             tracker.state_owned = true;
                         }
                     }
-                    if current_file_size < len {
-                        file.set_len(len)
-                            .await
-                            .context("Failed to set file length")?;
-                    }
+                    preallocate(&part_path, len, false).await?;
                     let state = Arc::new(tokio::sync::Mutex::new(state));
-                    self.download_segmented_or_single(&output_path, len, state, &state_path)
+                    self.download_segmented_or_single(&part_path, len, state, &state_path)
                         .await?;
                 } else if !self.force
                     && !state_existed
                     && is_already_downloaded(existing.as_ref(), len, &remote)
                 {
                     // CASE B: no state and the file is already the remote one -> skip.
-                    // (With a leftover state, a full-size file is a preallocated partial one.)
+                    // (A leftover state means that a download meant to replace it was started.)
                     *self.status_signal.lock().await = DownloadStatus::Skipped;
                     if let Some(pb) = &self.pb {
                         pb.finish_with_message("Already downloaded (Verifying...)");
                     }
                 } else {
                     // CASE C: fresh start.
-                    if current_file_size > 0 {
-                        file.set_len(0).await?;
-                        file.rewind().await?;
-                    }
-
                     // 1. Create & Save Initial State
                     let mut state =
                         DownloadState::new(len, self.chunk_size, remote.clone(), self.origin());
@@ -563,19 +619,12 @@ impl DownloadTask {
                     self.tracker.lock().unwrap().state_owned = true;
 
                     // 2. Preallocate
-                    file.set_len(len)
-                        .await
-                        .context("Failed to set file length")?;
+                    preallocate(&part_path, len, true).await?;
 
                     // 3. Run
                     let state = Arc::new(tokio::sync::Mutex::new(state));
-                    self.download_segmented_or_single(&output_path, len, state, &state_path)
+                    self.download_segmented_or_single(&part_path, len, state, &state_path)
                         .await?;
-                }
-
-                // Cleanup state file on success
-                if state_path.exists() {
-                    tokio::fs::remove_file(state_path).await?;
                 }
             }
             _ => {
@@ -592,23 +641,26 @@ impl DownloadTask {
                         pb.finish_with_message("Already downloaded (Verifying...)");
                     }
                 } else {
-                    self.download_single(&output_path).await?;
+                    self.download_single(&part_path, &state_path).await?;
                 }
             }
         }
 
-        // 5. Verification
+        // 5. Verification, of the `.part` file unless the download was skipped. The state is kept
+        // until the checks pass: a run killed here leaves a complete `.part` file, which the next
+        // run only has to check.
         let duration = start_time.elapsed();
+        let skipped = *self.status_signal.lock().await == DownloadStatus::Skipped;
+        let checked_path = if skipped { &output_path } else { &part_path };
         let mut verified = false;
 
         // Standard Check: LengthVerifier (Mandatory if content_length known)
         if let Some(expected_len) = content_length {
             let verifier = LengthVerifier::new(expected_len);
             if let VerifyOutcome::Invalid(reason) =
-                verifier.verify(&output_path, &Progress::hidden()).await?
+                verifier.verify(checked_path, &Progress::hidden()).await?
             {
-                // cleanup corrupted file
-                let _ = tokio::fs::remove_file(&output_path).await;
+                self.discard_invalid(checked_path, &state_path).await;
                 return Err(VerificationFailed {
                     check: "Length",
                     reason,
@@ -626,10 +678,9 @@ impl DownloadTask {
             let progress = Progress::new(self.pb.clone());
             for verifier in &self.job.verifiers {
                 if let VerifyOutcome::Invalid(reason) =
-                    verifier.verify(&output_path, &progress).await?
+                    verifier.verify(checked_path, &progress).await?
                 {
-                    // cleanup corrupted file
-                    let _ = tokio::fs::remove_file(&output_path).await;
+                    self.discard_invalid(checked_path, &state_path).await;
                     return Err(VerificationFailed {
                         check: "Custom",
                         reason,
@@ -653,11 +704,11 @@ impl DownloadTask {
             status = DownloadStatus::Resumed;
         }
 
-        // Stamp the file with the server's modification time, so that the next run can tell
-        // it is already downloaded (see `is_already_downloaded`).
-        if status != DownloadStatus::Skipped {
+        // 6. Stamp the file with the server's modification time, so that the next run can tell
+        // it is already downloaded (see `is_already_downloaded`), then give it its final name.
+        if !skipped {
             if let Some(remote_time) = remote.last_modified_time() {
-                let path = output_path.clone();
+                let path = part_path.clone();
                 tokio::task::spawn_blocking(move || {
                     std::fs::OpenOptions::new()
                         .write(true)
@@ -667,6 +718,10 @@ impl DownloadTask {
                 .await?
                 .context("Failed to set the file modification time")?;
             }
+            tokio::fs::rename(&part_path, &output_path)
+                .await
+                .context("Failed to rename the downloaded file to its final name")?;
+            remove_if_exists(&state_path).await?;
         }
 
         if let Some(pb) = &self.pb {
@@ -695,12 +750,27 @@ impl DownloadTask {
         })
     }
 
+    /// Deletes a file that failed a check, and the state that describes it: the next attempt
+    /// starts over, so nothing of a previous run is reused after all.
+    async fn discard_invalid(&self, path: &Path, state_path: &Path) {
+        let _ = tokio::fs::remove_file(path).await;
+        let _ = tokio::fs::remove_file(state_path).await;
+        self.tracker
+            .lock()
+            .unwrap()
+            .forget_resume("the resumed file failed its checks");
+    }
+
     /// Performs a simple single-threaded download for non-resumable or small files.
-    async fn download_single(&self, path: &Path) -> anyhow::Result<()> {
+    ///
+    /// A request that is refused leaves the disk untouched, so that a segmented download left by
+    /// a previous run can still resume. Once the server sends the file, `path` is rewritten and
+    /// the state goes; a failure then deletes the partial file, as nothing can resume from it.
+    async fn download_single(&self, path: &Path, state_path: &Path) -> anyhow::Result<()> {
         // Acquire 1 permit for the whole download
         let _permit = self.global_semaphore.acquire().await?;
 
-        let mut response = self
+        let response = self
             .client
             .get(&self.job.url)
             .headers(self.headers.clone())
@@ -713,7 +783,16 @@ impl DownloadTask {
                 HttpStatusError::new("GET request", response.status(), response.headers()).into(),
             );
         }
-        // Created (and truncated) only now that the response is known to be successful.
+        remove_if_exists(state_path).await?;
+        let result = self.write_body(response, path).await;
+        if result.is_err() {
+            let _ = tokio::fs::remove_file(path).await;
+        }
+        result
+    }
+
+    /// Writes the body of `response` into a new file at `path`.
+    async fn write_body(&self, mut response: reqwest::Response, path: &Path) -> anyhow::Result<()> {
         let mut file = tokio::fs::File::create(path)
             .await
             .context("Failed to create file")?;
@@ -743,7 +822,7 @@ impl DownloadTask {
         state_path: &Path,
         total_len: u64,
         remote: &RemoteIdentity,
-        current_file_size: u64,
+        part_size: u64,
     ) -> anyhow::Result<Option<DownloadState>> {
         let origin = self.origin();
         let reason = match DownloadState::load_from_file(state_path).await {
@@ -752,7 +831,7 @@ impl DownloadTask {
                 "it does not match this download (size, chunk size or remote file changed)"
                     .to_string()
             }
-            Ok(Some(state)) if state.completed_end() > current_file_size => {
+            Ok(Some(state)) if state.completed_end() > part_size => {
                 "the partial file is missing or truncated".to_string()
             }
             Ok(Some(mut state)) => {
@@ -816,21 +895,12 @@ impl DownloadTask {
                     pb.set_position(0);
                 }
                 // The partial state no longer describes anything: the file is rewritten whole.
-                if state_path.exists() {
-                    tokio::fs::remove_file(state_path).await?;
-                }
-                {
-                    let mut tracker = self.tracker.lock().unwrap();
-                    if tracker.resumed {
-                        // The bytes of the previous run are not reused after all.
-                        tracker.resumed = false;
-                        tracker.resumed_bytes = 0;
-                        tracker.discarded_state.get_or_insert_with(|| {
-                            "the server sent the whole file instead of a range".to_string()
-                        });
-                    }
-                }
-                self.download_single(path).await
+                remove_if_exists(state_path).await?;
+                self.tracker
+                    .lock()
+                    .unwrap()
+                    .forget_resume("the server sent the whole file instead of a range");
+                self.download_single(path, state_path).await
             }
             other => other,
         }
@@ -1015,6 +1085,7 @@ impl DownloadTask {
             }
         }
 
-        Ok(())
+        // Every chunk is done: a run killed during the checks resumes from there.
+        state.lock().await.save_to_file(state_path).await
     }
 }

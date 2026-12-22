@@ -4,10 +4,11 @@
 //! `rpd` command-line tool.
 //!
 //! A file whose server accepts ranges is downloaded in chunks, over several connections. The
-//! chunks already written are recorded in a state file next to the download
+//! data goes to `<file>.part` and the chunks already written are recorded in a state file
 //! (`<file>.riprendi`), so an interrupted download resumes where it stopped. After the
 //! download, the file length is checked against `Content-Length`, and optional verifiers check
-//! its content (every stream of a gzip or bzip2 file is decoded).
+//! its content (every stream of a gzip or bzip2 file is decoded). Only then does the file get
+//! its final name.
 //!
 //! ## Core components
 //!

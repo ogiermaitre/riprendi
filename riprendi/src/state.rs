@@ -6,7 +6,10 @@ use std::time::{Instant, SystemTime};
 
 /// Version of the `.riprendi` file format. A state file with another version is discarded
 /// rather than misread.
-pub const STATE_VERSION: u32 = 1;
+///
+/// Version 2: the partial data is in `<file>.part`. In version 1 (riprendi 0.1) it was in the
+/// file itself; such a download is moved to the new layout when it resumes.
+pub const STATE_VERSION: u32 = 2;
 
 /// Identifies the remote file, from the validators of the HEAD response.
 ///

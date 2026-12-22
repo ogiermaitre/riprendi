@@ -34,7 +34,8 @@ pub trait Verifier: Send + Sync {
     /// could not be carried out (e.g. file not found).
     ///
     /// # Arguments
-    /// * `path` - The path to the file to verify.
+    /// * `path` - The path to the file to verify. A file just downloaded still has its temporary
+    ///   name, `<file>.part`: do not rely on the extension.
     /// * `progress` - Where to report how much of the file has been checked (see [`Progress`]).
     async fn verify(&self, path: &Path, progress: &Progress) -> anyhow::Result<VerifyOutcome>;
 }
