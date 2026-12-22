@@ -374,8 +374,8 @@ impl Session {
                     let retry_after = status_error.and_then(|s| s.retry_after);
                     let progressed = std::mem::take(&mut tracker.lock().unwrap().progressed);
                     let give_up = if is_verification_failure(&e) {
-                        // A complete download that fails its checks is not progress. The file
-                        // was deleted and is downloaded again from zero: the chunks of that
+                        // A complete file that fails its checks is not progress. It is
+                        // downloaded again from zero: the chunks of that
                         // new download count as progress (`verification_failures` bounds it).
                         tracker.lock().unwrap().high_water = 0;
                         verification_failures += 1;

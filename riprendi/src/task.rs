@@ -378,6 +378,9 @@ pub(crate) struct ResumeTracker {
     /// retries in a row. `high_water` only goes back to 0 when a complete file fails its
     /// checks and is downloaded again, which happens once: a download that keeps failing ends.
     pub progressed: bool,
+    /// The file already under the final name failed the checks: it must be downloaded, not
+    /// skipped again. It stays there until the new file has passed them.
+    pub existing_invalid: bool,
 }
 
 impl ResumeTracker {
@@ -582,6 +585,12 @@ impl DownloadTask {
             }
         }
 
+        // A file already there is the remote one, unless a previous attempt found it invalid.
+        let already_downloaded = !self.force
+            && !self.tracker.lock().unwrap().existing_invalid
+            && content_length
+                .is_some_and(|len| is_already_downloaded(existing.as_ref(), len, &remote));
+
         // 4. Download Strategy Selection
         match content_length {
             Some(len) if accept_ranges && len > self.chunk_size => {
@@ -614,10 +623,7 @@ impl DownloadTask {
                     let state = Arc::new(tokio::sync::Mutex::new(state));
                     self.download_segmented_or_single(&part_path, len, state, &state_path)
                         .await?;
-                } else if !self.force
-                    && !state_existed
-                    && is_already_downloaded(existing.as_ref(), len, &remote)
-                {
+                } else if !state_existed && already_downloaded {
                     // CASE B: no state and the file is already the remote one -> skip.
                     // (A leftover state means that a download meant to replace it was started.)
                     *self.status_signal.lock().await = DownloadStatus::Skipped;
@@ -645,10 +651,6 @@ impl DownloadTask {
                 // FALLBACK / SMALL FILES
                 // Single stream download. No resume: the file is rewritten from scratch by
                 // `download_single`, once the GET response is known to be successful.
-                let already_downloaded = !self.force
-                    && content_length
-                        .is_some_and(|len| is_already_downloaded(existing.as_ref(), len, &remote));
-
                 if already_downloaded {
                     *self.status_signal.lock().await = DownloadStatus::Skipped;
                     if let Some(pb) = &self.pb {
@@ -674,7 +676,8 @@ impl DownloadTask {
             if let VerifyOutcome::Invalid(reason) =
                 verifier.verify(checked_path, &Progress::hidden()).await?
             {
-                self.discard_invalid(checked_path, &state_path).await;
+                self.discard_invalid(checked_path, &state_path, skipped)
+                    .await;
                 return Err(VerificationFailed {
                     check: "Length",
                     reason,
@@ -694,7 +697,8 @@ impl DownloadTask {
                 if let VerifyOutcome::Invalid(reason) =
                     verifier.verify(checked_path, &progress).await?
                 {
-                    self.discard_invalid(checked_path, &state_path).await;
+                    self.discard_invalid(checked_path, &state_path, skipped)
+                        .await;
                     return Err(VerificationFailed {
                         check: "Custom",
                         reason,
@@ -764,9 +768,16 @@ impl DownloadTask {
         })
     }
 
-    /// Deletes a file that failed a check, and the state that describes it: the next attempt
-    /// starts over, so nothing of a previous run is reused after all.
-    async fn discard_invalid(&self, path: &Path, state_path: &Path) {
+    /// Deals with a file that failed a check, so that the next attempt downloads it from scratch.
+    ///
+    /// A `.part` file is deleted, with the state that describes it: nothing of a previous run is
+    /// reused after all. A file under the final name (`skipped`) is never deleted: the check
+    /// itself may be wrong, such as a hash badly copied.
+    async fn discard_invalid(&self, path: &Path, state_path: &Path, skipped: bool) {
+        if skipped {
+            self.tracker.lock().unwrap().existing_invalid = true;
+            return;
+        }
         let _ = tokio::fs::remove_file(path).await;
         let _ = tokio::fs::remove_file(state_path).await;
         self.tracker

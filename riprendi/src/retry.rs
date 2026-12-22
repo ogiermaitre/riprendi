@@ -39,7 +39,7 @@ pub(crate) fn is_permanent_status(status: StatusCode) -> bool {
         && status != StatusCode::TOO_MANY_REQUESTS
 }
 
-/// The downloaded file failed a check (length or verifier) and was deleted. Downloading it
+/// The file failed a check (length or verifier). Downloading it
 /// again may help once (corrupted in transit), not more: the server likely holds a bad file.
 #[derive(Debug, thiserror::Error)]
 #[error("{check} verification failed: {reason}")]

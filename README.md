@@ -2,7 +2,7 @@
 
 Resumable, segmented HTTP downloads with integrity checks: a Rust library, the `rpd` command-line tool, and Python bindings.
 
-A download that stops resumes where it stopped, a file that is already complete is not downloaded again, and a file that is truncated or corrupt (wrong length, invalid gzip or bzip2 data) is reported as failed instead of being kept.
+A download that stops resumes where it stopped, a file that is already complete is not downloaded again, and a file that is truncated or corrupt (wrong length, invalid gzip or bzip2 data) is reported as failed instead of being taken for a good one.
 
 ```bash
 cargo install --path riprendi
