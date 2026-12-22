@@ -55,11 +55,10 @@ fn lock_file(path: &Path) -> io::Result<Option<File>> {
             .truncate(false)
             .open(path)?;
         if let Err(e) = flock(&file, libc::LOCK_EX | libc::LOCK_NB) {
-            return match e.kind() {
-                io::ErrorKind::WouldBlock => Ok(None),
-                io::ErrorKind::Interrupted => continue,
-                _ => Err(e),
-            };
+            if e.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return if means_held(&e) { Ok(None) } else { Err(e) };
         }
         // The previous holder may have deleted the file between the two calls: the lock is then
         // on a file nobody else can open, and protects nothing.
@@ -73,6 +72,15 @@ fn lock_file(path: &Path) -> io::Result<Option<File>> {
             Err(e) => return Err(e),
         }
     }
+}
+
+/// Whether this error of `flock` means that the lock is held.
+///
+/// On a CIFS mount, Linux reports a held lock as `EACCES` instead of `EWOULDBLOCK`. Only for
+/// `flock`: from `open`, `EACCES` means that the directory or the file cannot be written.
+#[cfg(unix)]
+fn means_held(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::WouldBlock || e.raw_os_error() == Some(libc::EACCES)
 }
 
 #[cfg(unix)]
@@ -170,6 +178,32 @@ mod tests {
             }
         });
         assert!(taken.into_inner() > 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_lock_held_on_a_cifs_mount_counts_as_held() {
+        let means_held = |code| super::means_held(&io::Error::from_raw_os_error(code));
+        assert!(means_held(libc::EWOULDBLOCK));
+        assert!(means_held(libc::EACCES));
+        // No locks on this file system: the download goes on without one.
+        assert!(!means_held(libc::ENOLCK));
+        assert!(!means_held(libc::EOPNOTSUPP));
+    }
+
+    /// `EACCES` from `open` is not a held lock.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_read_only_directory_is_not_a_held_lock() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("riprendi_ro_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        // Root writes anywhere: the lock is then taken, which is not a refusal either.
+        let acquired = OutputLock::acquire(dir.join("f.lock")).await;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        drop(acquired.unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]
