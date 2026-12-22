@@ -2,14 +2,40 @@ use futures::stream::StreamExt;
 use pyo3::prelude::*;
 use riprendi_core::SessionBuilder;
 use riprendi_core::{DownloadJob, DownloadStatus, DownloadSummary, HashVerifier};
+use std::future::Future;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::runtime::Runtime;
+use tokio::task::JoinHandle;
 
 fn runtime() -> &'static Runtime {
     static RUNTIME: OnceLock<Runtime> = OnceLock::new();
     RUNTIME.get_or_init(|| Runtime::new().unwrap())
+}
+
+/// A task of the Tokio runtime that stops when this handle is dropped. Cancelling a Python task
+/// drops the coroutine's future, and with it this handle; a bare `JoinHandle` would let the
+/// download go on in the background.
+struct AbortOnDrop<T>(JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Runs `future` on the Tokio runtime until it ends, or until the returned future is dropped.
+/// Awaiting it suspends the Python coroutine.
+async fn run<F>(future: F) -> PyResult<F::Output>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    let mut task = AbortOnDrop(runtime().spawn(future));
+    (&mut task.0)
+        .await
+        .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))
 }
 
 #[pyclass(name = "DownloadStatus", eq, eq_int)]
@@ -95,6 +121,8 @@ fn create_fail_summary(url: String, error: String) -> PyDownloadSummary {
 #[pyclass(name = "DownloadStream")]
 pub struct PyDownloadStream {
     rx: Arc<tokio::sync::Mutex<tokio::sync::mpsc::Receiver<PyDownloadSummary>>>,
+    /// The downloads stop when Python drops the stream.
+    _task: AbortOnDrop<()>,
 }
 
 #[pymethods]
@@ -244,11 +272,7 @@ impl PySession {
         let session = self.inner.clone();
         let job = self.job(url, output_path, hash, &headers)?;
 
-        // Run on the Tokio runtime; awaiting the handle suspends the Python coroutine.
-        let handle = runtime().spawn(async move { session.execute(job).await });
-        let result = handle
-            .await
-            .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))?;
+        let result = run(async move { session.execute(job).await }).await?;
 
         match result {
             Ok(summary) => Ok(PyDownloadSummary::from(summary)),
@@ -268,10 +292,7 @@ impl PySession {
         let jobs = self.jobs(jobs, &headers)?;
         let urls: Vec<String> = jobs.iter().map(|job| job.url.clone()).collect();
 
-        let handle = runtime().spawn(async move { session.execute_all(jobs).await });
-        let results = handle
-            .await
-            .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))?;
+        let results = run(async move { session.execute_all(jobs).await }).await?;
 
         Ok(results
             .into_iter()
@@ -295,7 +316,7 @@ impl PySession {
         let (tx, rx) = tokio::sync::mpsc::channel(100);
 
         // Spawn on Tokio runtime. The core stream checks that no two jobs write to the same file.
-        runtime().spawn(async move {
+        let task = runtime().spawn(async move {
             let mut stream = std::pin::pin!(session.execute_stream(jobs));
 
             while let Some(result) = stream.next().await {
@@ -312,6 +333,7 @@ impl PySession {
 
         Ok(PyDownloadStream {
             rx: Arc::new(tokio::sync::Mutex::new(rx)),
+            _task: AbortOnDrop(task),
         })
     }
 }

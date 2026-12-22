@@ -26,7 +26,8 @@ impl HttpStatusError {
     }
 
     /// Whether asking again cannot help: client errors (404, 410, 403, ...), except 408
-    /// (Request Timeout) and 429 (Too Many Requests), which say "later".
+    /// (Request Timeout) and 429 (Too Many Requests), which say "later"; and redirects, which
+    /// only get here when they are not followed.
     pub fn is_permanent(&self) -> bool {
         is_permanent_status(self.status)
     }
@@ -34,12 +35,31 @@ impl HttpStatusError {
 
 /// See [`HttpStatusError::is_permanent`].
 pub(crate) fn is_permanent_status(status: StatusCode) -> bool {
-    status.is_client_error()
-        && status != StatusCode::REQUEST_TIMEOUT
-        && status != StatusCode::TOO_MANY_REQUESTS
+    status.is_redirection()
+        || status.is_client_error()
+            && status != StatusCode::REQUEST_TIMEOUT
+            && status != StatusCode::TOO_MANY_REQUESTS
 }
 
-/// The downloaded file failed a check (length or verifier) and was deleted. Downloading it
+/// Whether trying again cannot help: a permanent HTTP status, or a disk that refuses the write.
+///
+/// Errors of the HTTP stack are left out of the second case: a firewall can also answer
+/// "permission denied" to a connection. So is Windows, where a file held open for a moment by
+/// another program (an antivirus) gives the same error.
+pub(crate) fn is_permanent(error: &anyhow::Error) -> bool {
+    use std::io::ErrorKind::{PermissionDenied, ReadOnlyFilesystem};
+    if let Some(status_error) = http_status_error(error) {
+        return status_error.is_permanent();
+    }
+    cfg!(not(windows))
+        && !error.chain().any(|e| e.is::<reqwest::Error>())
+        && error
+            .chain()
+            .filter_map(|e| e.downcast_ref::<std::io::Error>())
+            .any(|e| matches!(e.kind(), PermissionDenied | ReadOnlyFilesystem))
+}
+
+/// The file failed a check (length or verifier). Downloading it
 /// again may help once (corrupted in transit), not more: the server likely holds a bad file.
 #[derive(Debug, thiserror::Error)]
 #[error("{check} verification failed: {reason}")]
@@ -144,7 +164,7 @@ mod tests {
 
     #[test]
     fn permanent_statuses() {
-        for code in [400, 401, 403, 404, 410, 416] {
+        for code in [302, 400, 401, 403, 404, 410, 416] {
             assert!(is_permanent_status(StatusCode::from_u16(code).unwrap()));
         }
         for code in [408, 429, 500, 502, 503, 504] {

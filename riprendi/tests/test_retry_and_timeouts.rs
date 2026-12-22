@@ -658,3 +658,92 @@ async fn test_progress_after_a_failed_check_still_resets_the_retry_count() {
     assert_eq!(summary.retries, 2, "md5 mismatch, then the 500");
     let _ = tokio::fs::remove_dir_all(&dir).await;
 }
+
+/// Nothing to wait for when the job itself is wrong, or the disk refuses the file (issue #30).
+#[tokio::test]
+async fn test_errors_that_cannot_go_away_are_not_retried() {
+    let mock = MockServer::start().await;
+    mount_file(&mock).await;
+    Mock::given(path("/moved.bin"))
+        .respond_with(ResponseTemplate::new(302).insert_header("Location", ROUTE))
+        .mount(&mock)
+        .await;
+    let dir = temp_dir("permanent").await;
+    let file = dir.join("file.bin");
+    tokio::fs::write(&file, b"a file").await.unwrap();
+    let good_url = format!("{}{ROUTE}", mock.uri());
+    let moved = format!("{}/moved.bin", mock.uri());
+    let output = dir.join("out.bin");
+
+    let session = session().follow_redirects(false).build().unwrap();
+    for (url, output, expected) in [
+        ("not-a-url", &output, "invalid URL"),
+        ("ftp://host/file", &output, "only http:// and https://"),
+        (&good_url, &dir.join("missing/out.bin"), "does not exist"),
+        (&good_url, &file.join("out.bin"), "not a directory"),
+        (&good_url, &dir, "is a directory"),
+        (&moved, &output, "302"),
+    ] {
+        let summary = session
+            .download(url.to_string(), Some(output.clone()))
+            .await
+            .unwrap();
+        assert_eq!(summary.status, DownloadStatus::Failed, "{url}");
+        let error = summary.error.unwrap();
+        assert!(error.contains(expected), "{error}");
+        assert_eq!(summary.retries, 0, "{error}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_a_read_only_directory_is_not_retried() {
+    use std::os::unix::fs::PermissionsExt;
+    let mock = MockServer::start().await;
+    mount_file(&mock).await;
+    let dir = temp_dir("read_only").await;
+    let mode = |mode| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode));
+    mode(0o555).unwrap();
+    // root writes anywhere: nothing to test then.
+    let refused = std::fs::write(dir.join("probe"), b"").is_err();
+    let summary = session()
+        .build()
+        .unwrap()
+        .download(format!("{}{ROUTE}", mock.uri()), Some(dir.join("out.bin")))
+        .await
+        .unwrap();
+    mode(0o755).unwrap();
+    if refused {
+        assert_eq!(summary.status, DownloadStatus::Failed);
+        assert_eq!(summary.retries, 0, "{summary:?}");
+    }
+}
+
+/// The duration covers every attempt and the waits between them, not the last attempt only
+/// (issue #31).
+#[tokio::test]
+async fn test_duration_includes_the_attempts_before_the_last() {
+    let mock = MockServer::start().await;
+    mount_file(&mock).await;
+    fail_range(&mock, "bytes=20-29", ResponseTemplate::new(503), 1).await;
+    let output = temp_dir("duration").await.join("file.bin");
+    let wait = Duration::from_millis(300);
+
+    let started = Instant::now();
+    let summary = session()
+        .retry_wait(wait)
+        .build()
+        .unwrap()
+        .download(format!("{}{ROUTE}", mock.uri()), Some(output.clone()))
+        .await
+        .unwrap();
+    let elapsed = started.elapsed();
+
+    assert_downloaded(&summary, &output).await;
+    assert_eq!(summary.retries, 1);
+    assert!(
+        wait <= summary.duration && summary.duration <= elapsed,
+        "{:?} out of {elapsed:?}",
+        summary.duration
+    );
+}

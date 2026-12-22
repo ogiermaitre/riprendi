@@ -49,7 +49,8 @@ pub struct DownloadSummary {
     /// The total size of the file in bytes, if known.
     #[serde(rename = "size")]
     pub total_size: Option<u64>,
-    /// How long the download took (wall time).
+    /// How long the download took (wall time), from the first attempt, waits between attempts
+    /// included. The checks of the last attempt are not counted.
     #[serde(
         serialize_with = "serialize_duration_as_ms",
         rename = "duration_ms",
@@ -315,7 +316,8 @@ impl DownloadJobBuilder {
 
     /// Set an explicit output directory.
     ///
-    /// The filename will be automatically derived from the URL and appended to this directory.
+    /// The filename will be automatically derived from the URL and appended to this directory,
+    /// which must exist.
     /// If `output_path` is also set, this value is ignored (and a warning is printed).
     pub fn output_dir(mut self, path: impl Into<PathBuf>) -> Self {
         self.output_dir = Some(path.into());
@@ -378,6 +380,9 @@ pub(crate) struct ResumeTracker {
     /// retries in a row. `high_water` only goes back to 0 when a complete file fails its
     /// checks and is downloaded again, which happens once: a download that keeps failing ends.
     pub progressed: bool,
+    /// The file already under the final name failed the checks: it must be downloaded, not
+    /// skipped again. It stays there until the new file has passed them.
+    pub existing_invalid: bool,
 }
 
 impl ResumeTracker {
@@ -433,13 +438,42 @@ pub struct DownloadTask {
     pub save_state_interval: Duration,
     pub force: bool,
     pub(crate) tracker: Arc<std::sync::Mutex<ResumeTracker>>,
-    /// The job's headers, checked (see [`job_headers`]).
+    /// The job's headers, checked (see [`check_job`]).
     pub(crate) headers: HeaderMap,
+}
+
+/// Checks what can be checked of a job before any request, and returns its headers: the URL can
+/// be requested, and the output path can receive a file.
+pub(crate) async fn check_job(job: &DownloadJob) -> anyhow::Result<HeaderMap> {
+    let url = reqwest::Url::parse(&job.url).map_err(|e| anyhow::anyhow!("invalid URL: {e}"))?;
+    anyhow::ensure!(
+        matches!(url.scheme(), "http" | "https"),
+        "invalid URL: {}:// is not supported, only http:// and https://",
+        url.scheme()
+    );
+
+    let path = job.resolved_output_path();
+    // The final rename would fail, after the whole download.
+    if tokio::fs::metadata(&path).await.is_ok_and(|m| m.is_dir()) {
+        anyhow::bail!("{} is a directory", path.display());
+    }
+    // An empty parent is the current directory. Other errors than a missing directory (a network
+    // share that does not answer) may pass: the download will tell.
+    if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+        match tokio::fs::metadata(dir).await {
+            Ok(meta) if !meta.is_dir() => anyhow::bail!("{} is not a directory", dir.display()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                anyhow::bail!("output directory {} does not exist", dir.display())
+            }
+            _ => {}
+        }
+    }
+    job_headers(job)
 }
 
 /// The job's headers as a `HeaderMap`, or the error naming the invalid one (its value is not
 /// shown: it may be a secret).
-pub(crate) fn job_headers(job: &DownloadJob) -> anyhow::Result<HeaderMap> {
+fn job_headers(job: &DownloadJob) -> anyhow::Result<HeaderMap> {
     let mut map = HeaderMap::new();
     for (name, value) in &job.headers {
         let header_name = HeaderName::from_bytes(name.as_bytes())
@@ -571,16 +605,17 @@ impl DownloadTask {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(e).context("Failed to read existing file metadata"),
         };
-        // The final rename would fail, after the whole download.
-        if existing.as_ref().is_some_and(|meta| meta.is_dir()) {
-            anyhow::bail!("{} is a directory", output_path.display());
-        }
-
         if let Some(pb) = &self.pb {
             if let Some(len) = content_length {
                 pb.set_length(len);
             }
         }
+
+        // A file already there is the remote one, unless a previous attempt found it invalid.
+        let already_downloaded = !self.force
+            && !self.tracker.lock().unwrap().existing_invalid
+            && content_length
+                .is_some_and(|len| is_already_downloaded(existing.as_ref(), len, &remote));
 
         // 4. Download Strategy Selection
         match content_length {
@@ -614,10 +649,7 @@ impl DownloadTask {
                     let state = Arc::new(tokio::sync::Mutex::new(state));
                     self.download_segmented_or_single(&part_path, len, state, &state_path)
                         .await?;
-                } else if !self.force
-                    && !state_existed
-                    && is_already_downloaded(existing.as_ref(), len, &remote)
-                {
+                } else if !state_existed && already_downloaded {
                     // CASE B: no state and the file is already the remote one -> skip.
                     // (A leftover state means that a download meant to replace it was started.)
                     *self.status_signal.lock().await = DownloadStatus::Skipped;
@@ -645,10 +677,6 @@ impl DownloadTask {
                 // FALLBACK / SMALL FILES
                 // Single stream download. No resume: the file is rewritten from scratch by
                 // `download_single`, once the GET response is known to be successful.
-                let already_downloaded = !self.force
-                    && content_length
-                        .is_some_and(|len| is_already_downloaded(existing.as_ref(), len, &remote));
-
                 if already_downloaded {
                     *self.status_signal.lock().await = DownloadStatus::Skipped;
                     if let Some(pb) = &self.pb {
@@ -674,7 +702,8 @@ impl DownloadTask {
             if let VerifyOutcome::Invalid(reason) =
                 verifier.verify(checked_path, &Progress::hidden()).await?
             {
-                self.discard_invalid(checked_path, &state_path).await;
+                self.discard_invalid(checked_path, &state_path, skipped)
+                    .await;
                 return Err(VerificationFailed {
                     check: "Length",
                     reason,
@@ -694,7 +723,8 @@ impl DownloadTask {
                 if let VerifyOutcome::Invalid(reason) =
                     verifier.verify(checked_path, &progress).await?
                 {
-                    self.discard_invalid(checked_path, &state_path).await;
+                    self.discard_invalid(checked_path, &state_path, skipped)
+                        .await;
                     return Err(VerificationFailed {
                         check: "Custom",
                         reason,
@@ -764,9 +794,16 @@ impl DownloadTask {
         })
     }
 
-    /// Deletes a file that failed a check, and the state that describes it: the next attempt
-    /// starts over, so nothing of a previous run is reused after all.
-    async fn discard_invalid(&self, path: &Path, state_path: &Path) {
+    /// Deals with a file that failed a check, so that the next attempt downloads it from scratch.
+    ///
+    /// A `.part` file is deleted, with the state that describes it: nothing of a previous run is
+    /// reused after all. A file under the final name (`skipped`) is never deleted: the check
+    /// itself may be wrong, such as a hash badly copied.
+    async fn discard_invalid(&self, path: &Path, state_path: &Path, skipped: bool) {
+        if skipped {
+            self.tracker.lock().unwrap().existing_invalid = true;
+            return;
+        }
         let _ = tokio::fs::remove_file(path).await;
         let _ = tokio::fs::remove_file(state_path).await;
         self.tracker

@@ -428,3 +428,37 @@ async fn test_refused_get_keeps_a_download_that_can_resume() {
     assert_eq!(tokio::fs::read(&output).await.unwrap(), BODY);
     let _ = tokio::fs::remove_dir_all(&dir).await;
 }
+
+/// A hash badly copied must not cost a valid file: the one already there is only replaced by a
+/// file that passes the checks (issue #26). Checked in a single stream and in segments.
+#[tokio::test]
+async fn test_existing_file_failing_its_checks_is_kept_until_replaced() {
+    for (name, chunk_size) in [("single", 1000), ("segmented", 10)] {
+        let mock = range_server().await;
+        let output = temp_dir(&format!("existing_invalid_{name}"))
+            .await
+            .join("file.bin");
+        tokio::fs::write(&output, BODY).await.unwrap();
+        let url = format!("{}/file.bin", mock.uri());
+        let session = session(5).chunk_size(chunk_size).build().unwrap();
+
+        // Never valid: skipped, downloaded once, then given up.
+        let job_ = job(&url, &output, Some(Rejects::first(usize::MAX)));
+        let summary = session.execute(job_).await.unwrap();
+        assert_eq!(summary.status, DownloadStatus::Failed, "{name}");
+        assert_eq!(summary.retries, 1, "{name}");
+        assert!(count_gets(&mock).await > 0, "{name}: downloaded again");
+        assert_eq!(tokio::fs::read(&output).await.unwrap(), BODY, "{name}");
+        assert!(!part_path(&output).exists(), "{name}");
+        assert!(!state_path(&output).exists(), "{name}");
+
+        // A corrupt file of the right size is replaced by the good one.
+        tokio::fs::write(&output, vec![b'x'; BODY.len()])
+            .await
+            .unwrap();
+        let job_ = job(&url, &output, Some(Rejects::first(1)));
+        let summary = session.execute(job_).await.unwrap();
+        assert_eq!(summary.status, DownloadStatus::Downloaded, "{name}");
+        assert_eq!(tokio::fs::read(&output).await.unwrap(), BODY, "{name}");
+    }
+}

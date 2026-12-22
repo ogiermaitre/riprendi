@@ -329,3 +329,47 @@ async fn test_download_with_a_wrong_hash_fails_and_deletes_the_file() {
     assert_eq!(summary.retries, 1);
     assert!(!output.exists());
 }
+
+/// A file that cannot be read is not a corrupt file: the check fails to run, and the file is
+/// not deleted (issue #27). Reading a directory gives such an error on every system.
+#[tokio::test]
+async fn test_read_error_is_not_an_invalid_file() {
+    let dir = std::env::temp_dir();
+    let hidden = Progress::hidden();
+    assert!(GzVerifier::new().verify(&dir, &hidden).await.is_err());
+    assert!(Bz2Verifier::new().verify(&dir, &hidden).await.is_err());
+}
+
+/// An empty file holds no stream at all.
+#[tokio::test]
+async fn test_empty_file_is_invalid() {
+    for format in ["gz", "bz2"] {
+        let outcome = verify_bytes(format, "empty", b"").await;
+        assert!(!outcome.is_valid(), "{format}");
+    }
+}
+
+/// Decoding does not run on the async workers: on a runtime with a single thread, other tasks go
+/// on during a check (issue #32).
+#[tokio::test]
+async fn test_a_check_does_not_block_the_runtime() {
+    let path = temp_file(
+        "riprendi_verify_blocking.bz2",
+        &bzip2(&vec![7; 50 << 20]).await,
+    )
+    .await;
+    let verifier = Bz2Verifier::new();
+    let progress = Progress::hidden();
+    let mut check = verifier.verify(&path, &progress);
+    let mut ticks = 0;
+    let outcome = loop {
+        tokio::select! {
+            biased;
+            outcome = &mut check => break outcome.unwrap(),
+            _ = tokio::time::sleep(std::time::Duration::from_millis(1)) => ticks += 1,
+        }
+    };
+    let _ = tokio::fs::remove_file(&path).await;
+    assert!(outcome.is_valid());
+    assert!(ticks > 1, "{ticks} ticks during the check");
+}

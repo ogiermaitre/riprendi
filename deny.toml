@@ -1,0 +1,9 @@
+# cargo-deny, run by .github/workflows/audit.yml. It looks at the crates that are compiled, not
+# at the whole lockfile (which lists quinn, an optional dependency of reqwest left out here).
+[graph]
+all-features = true
+
+[advisories]
+version = 2
+# Unmaintained crates: only our direct dependencies are ours to replace.
+unmaintained = "workspace"
