@@ -25,8 +25,8 @@ use serde::{Deserialize, Serialize, Serializer};
 pub enum DownloadStatus {
     /// The file was downloaded in this session (retries included).
     Downloaded,
-    /// The download continued from the state a previous run left: see
-    /// [`DownloadSummary::resumed_bytes`].
+    /// The download reused chunks a previous run left on disk:
+    /// [`DownloadSummary::resumed_bytes`] is then above 0.
     Resumed,
     /// The file already existed and was complete, so it was skipped.
     Skipped,
@@ -524,9 +524,10 @@ impl DownloadTask {
                     {
                         let mut tracker = self.tracker.lock().unwrap();
                         if !tracker.state_owned {
-                            // Left by a previous run: this session resumes it.
-                            tracker.resumed = true;
+                            // Left by a previous run: this session resumes it, unless that run
+                            // was killed before it saved a completed chunk (nothing to reuse).
                             tracker.resumed_bytes = state.completed_bytes();
+                            tracker.resumed = tracker.resumed_bytes > 0;
                             tracker.state_owned = true;
                         }
                     }

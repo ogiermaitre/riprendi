@@ -178,7 +178,7 @@ impl PySession {
         user_agent=riprendi_core::DEFAULT_USER_AGENT,
         global_max_connections=10,
         chunk_size=5242880, // 5MB
-        save_state_interval=60,
+        save_state_interval=5,
         follow_redirects=true,
         show_progress=false,
         show_summary=false,

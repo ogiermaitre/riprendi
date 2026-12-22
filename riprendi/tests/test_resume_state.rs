@@ -174,6 +174,32 @@ async fn test_state_with_other_chunk_size_is_discarded() {
     let _ = tokio::fs::remove_dir_all(&dir).await;
 }
 
+/// A run killed before its first save of a completed chunk leaves a state that marks nothing as
+/// done: nothing is reused, so the next run is not a resume (issue #16).
+#[tokio::test]
+async fn test_state_with_no_completed_chunk_is_not_a_resume() {
+    let mock = MockServer::start().await;
+    mount(
+        &mock,
+        FileServer {
+            body: BODY,
+            etag: Some("\"v1\""),
+            last_modified: None,
+        },
+    )
+    .await;
+    let dir = temp_dir("no_chunk_done").await;
+    let output = dir.join("file.bin");
+    tokio::fs::write(&output, [0u8; 45]).await.unwrap();
+    write_state(&output, 10, "\"v1\"", &[false; 5]).await;
+
+    let summary = download(&mock, &output).await;
+    assert_downloaded(&summary, &output, BODY).await;
+    assert_eq!(summary.resumed_bytes, 0);
+    assert_eq!(summary.discarded_state, None);
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+}
+
 #[tokio::test]
 async fn test_state_without_partial_file_is_discarded() {
     let mock = MockServer::start().await;

@@ -77,7 +77,7 @@ impl Default for SessionBuilder {
             global_max_connections: 10,
             max_concurrent_downloads: 0,
             chunk_size: 1024 * 1024 * 5, // 5MB default
-            save_state_interval: Duration::from_secs(60),
+            save_state_interval: Duration::from_secs(5),
             follow_redirects: true,
             show_progress: false,
             show_summary: false,
@@ -99,6 +99,7 @@ impl SessionBuilder {
     /// - `global_max_connections`: 10
     /// - `max_concurrent_downloads`: 0 (no limit)
     /// - `chunk_size`: 5MB
+    /// - `save_state_interval`: 5 s
     /// - `follow_redirects`: true
     /// - `show_progress`: false
     /// - `retries`: 5, `retry_wait`: 10 s, `max_retry_wait`: 300 s
@@ -140,7 +141,7 @@ impl SessionBuilder {
         self
     }
 
-    /// Set the minimum time between two saves of the resume state (default 60 s).
+    /// Set the minimum time between two saves of the resume state (default 5 s).
     ///
     /// The state is written when the segmented download starts, then when a chunk completes
     /// and at least this long has passed since the last save. An interrupted download

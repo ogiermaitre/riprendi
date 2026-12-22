@@ -36,7 +36,7 @@ class Session:
         user_agent: str = ...,  # "riprendi/<version>"
         global_max_connections: int = 10,
         chunk_size: int = 5242880,
-        save_state_interval: int = 60,
+        save_state_interval: int = 5,
         follow_redirects: bool = True,
         show_progress: bool = False,
         show_summary: bool = False,
