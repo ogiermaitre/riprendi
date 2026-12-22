@@ -12,6 +12,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncSeekExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Semaphore, SemaphorePermit};
 
+use crate::lock::OutputLock;
 use crate::naming::file_name_from_url;
 use crate::progress::Progress;
 use crate::retry::{HttpStatusError, VerificationFailed};
@@ -428,6 +429,9 @@ pub(crate) struct ResumeTracker {
     /// The file already under the final name failed the checks: it must be downloaded, not
     /// skipped again. It stays there until the new file has passed them.
     pub existing_invalid: bool,
+    /// Held from the first look at the files on disk to the end of the call, waits between the
+    /// attempts included.
+    pub output_lock: Option<OutputLock>,
 }
 
 impl ResumeTracker {
@@ -699,6 +703,12 @@ impl DownloadTask {
         let output_path = self.job.resolved_output_path();
         let part_path = with_suffix(&output_path, ".part");
         let state_path = with_suffix(&output_path, ".riprendi");
+        // Not across the `await`: the guard of the tracker cannot be.
+        let locked = self.tracker.lock().unwrap().output_lock.is_some();
+        if !locked {
+            let lock = OutputLock::acquire(with_suffix(&output_path, ".riprendi.lock")).await?;
+            self.tracker.lock().unwrap().output_lock = Some(lock);
+        }
         migrate_v1_layout(&output_path, &part_path, &state_path).await?;
 
         // 3. Inspect the existing file, without creating or truncating it yet: if the
@@ -797,6 +807,10 @@ impl DownloadTask {
         // run only has to check.
         let duration = start_time.elapsed();
         let skipped = *self.status_signal.lock().await == DownloadStatus::Skipped;
+        if skipped {
+            // Nothing is written any more: other processes may check the same file.
+            self.tracker.lock().unwrap().output_lock = None;
+        }
         let checked_path = if skipped { &output_path } else { &part_path };
         let mut verified = false;
 
