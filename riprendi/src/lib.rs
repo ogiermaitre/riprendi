@@ -52,6 +52,7 @@ struct ReadmeDoctests;
 mod naming;
 mod progress;
 mod retry;
+mod route;
 mod session;
 mod state;
 mod task;
