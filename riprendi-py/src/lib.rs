@@ -119,6 +119,9 @@ pub struct PySession {
     inner: Arc<riprendi_core::Session>,
 }
 
+/// Request headers for every job of a call, such as `{"Authorization": "Bearer <token>"}`.
+type Headers = Option<std::collections::HashMap<String, String>>;
+
 /// One job of `download_all` / `download_stream`: `(url, output_path)` or
 /// `(url, output_path, hash)`.
 #[derive(FromPyObject)]
@@ -137,15 +140,18 @@ fn seconds(name: &str, value: f64) -> PyResult<Duration> {
 }
 
 impl PySession {
-    /// The session's job for `url`, with a [`HashVerifier`] first when `hash` is given;
-    /// ValueError for a malformed hash, before anything is downloaded.
+    /// The session's job for `url`, with a [`HashVerifier`] first when `hash` is given, and
+    /// `headers` on every request; ValueError for a malformed hash, before anything is
+    /// downloaded.
     fn job(
         &self,
         url: String,
         output_path: Option<String>,
         hash: Option<String>,
+        headers: &Headers,
     ) -> PyResult<DownloadJob> {
         let mut job = self.inner.job(url, output_path.map(PathBuf::from));
+        job.headers = headers.clone().unwrap_or_default().into_iter().collect();
         if let Some(hash) = hash {
             let verifier = HashVerifier::parse(&hash)
                 .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(format!("{e:#}")))?;
@@ -155,11 +161,11 @@ impl PySession {
         Ok(job)
     }
 
-    fn jobs(&self, jobs: Vec<JobArg>) -> PyResult<Vec<DownloadJob>> {
+    fn jobs(&self, jobs: Vec<JobArg>, headers: &Headers) -> PyResult<Vec<DownloadJob>> {
         jobs.into_iter()
             .map(|job| match job {
-                JobArg::WithHash(url, path, hash) => self.job(url, path, hash),
-                JobArg::Plain(url, path) => self.job(url, path, None),
+                JobArg::WithHash(url, path, hash) => self.job(url, path, hash, headers),
+                JobArg::Plain(url, path) => self.job(url, path, None, headers),
             })
             .collect()
     }
@@ -227,15 +233,16 @@ impl PySession {
         })
     }
 
-    #[pyo3(signature = (url, output_path=None, hash=None))]
+    #[pyo3(signature = (url, output_path=None, hash=None, headers=None))]
     async fn download(
         &self,
         url: String,
         output_path: Option<String>,
         hash: Option<String>,
+        headers: Headers,
     ) -> PyResult<PyDownloadSummary> {
         let session = self.inner.clone();
-        let job = self.job(url, output_path, hash)?;
+        let job = self.job(url, output_path, hash, &headers)?;
 
         // Run on the Tokio runtime; awaiting the handle suspends the Python coroutine.
         let handle = runtime().spawn(async move { session.execute(job).await });
@@ -251,9 +258,14 @@ impl PySession {
         }
     }
 
-    async fn download_all(&self, jobs: Vec<JobArg>) -> PyResult<Vec<PyDownloadSummary>> {
+    #[pyo3(signature = (jobs, headers=None))]
+    async fn download_all(
+        &self,
+        jobs: Vec<JobArg>,
+        headers: Headers,
+    ) -> PyResult<Vec<PyDownloadSummary>> {
         let session = self.inner.clone();
-        let jobs = self.jobs(jobs)?;
+        let jobs = self.jobs(jobs, &headers)?;
         let urls: Vec<String> = jobs.iter().map(|job| job.url.clone()).collect();
 
         let handle = runtime().spawn(async move { session.execute_all(jobs).await });
@@ -271,9 +283,14 @@ impl PySession {
             .collect())
     }
 
-    async fn download_stream(&self, jobs: Vec<JobArg>) -> PyResult<PyDownloadStream> {
+    #[pyo3(signature = (jobs, headers=None))]
+    async fn download_stream(
+        &self,
+        jobs: Vec<JobArg>,
+        headers: Headers,
+    ) -> PyResult<PyDownloadStream> {
         let session = self.inner.clone();
-        let jobs = self.jobs(jobs)?;
+        let jobs = self.jobs(jobs, &headers)?;
 
         let (tx, rx) = tokio::sync::mpsc::channel(100);
 

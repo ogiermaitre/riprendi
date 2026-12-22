@@ -88,6 +88,19 @@ struct Args {
     /// Expected hash of the file, as algorithm:hex (md5, sha1 or sha256). Only with a single URL.
     #[arg(long)]
     hash: Option<String>,
+
+    /// Extra request header, "Name: value", sent with every request (repeatable), e.g.
+    /// -H "Authorization: Bearer <token>". A redirect to another host drops Authorization.
+    #[arg(short = 'H', long = "header", value_parser = parse_header)]
+    headers: Vec<(String, String)>,
+}
+
+/// A header given as "Name: value".
+fn parse_header(value: &str) -> Result<(String, String), String> {
+    let (name, value) = value
+        .split_once(':')
+        .ok_or_else(|| "expected \"Name: value\"".to_string())?;
+    Ok((name.trim().to_string(), value.trim().to_string()))
 }
 
 /// A number of seconds, finite and not negative.
@@ -182,7 +195,11 @@ async fn main() -> anyhow::Result<()> {
     let start_time = std::time::Instant::now();
     let mut download_jobs: Vec<_> = jobs
         .iter()
-        .map(|(url, path)| session.job(url.clone(), path.clone()))
+        .map(|(url, path)| {
+            let mut job = session.job(url.clone(), path.clone());
+            job.headers = args.headers.clone();
+            job
+        })
         .collect();
     if let Some(hash) = hash {
         download_jobs[0].verifiers.insert(0, Arc::new(hash));

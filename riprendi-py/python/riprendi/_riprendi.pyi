@@ -1,4 +1,4 @@
-from typing import List, Optional, Tuple, Union
+from typing import Dict, List, Optional, Tuple, Union
 from enum import Enum
 
 # (url, output_path) or (url, output_path, hash)
@@ -50,22 +50,30 @@ class Session:
         max_concurrent_downloads: int = 0,  # downloads of a batch in progress at once; 0: no limit
     ) -> None: ...
     async def download(
-        self, url: str, output_path: Optional[str] = None, hash: Optional[str] = None
+        self,
+        url: str,
+        output_path: Optional[str] = None,
+        hash: Optional[str] = None,
+        headers: Optional[Dict[str, str]] = None,
     ) -> DownloadSummary:
         """Downloads one file. A failed download returns a summary with status `Failed`.
 
         `hash` is "md5:<hex>", "sha1:<hex>" or "sha256:<hex>": the file must match it. A malformed
-        hash raises ValueError.
+        hash raises ValueError. `headers` are sent with every request (e.g. a token for an API).
         """
 
-    async def download_all(self, jobs: List[Job]) -> List[DownloadSummary]:
+    async def download_all(
+        self, jobs: List[Job], headers: Optional[Dict[str, str]] = None
+    ) -> List[DownloadSummary]:
         """Downloads `(url, output_path)` or `(url, output_path, hash)` jobs concurrently;
         summaries in the order of `jobs`.
 
         A job that would write to the same file as an earlier one is not run: its status is `Failed`.
         """
 
-    async def download_stream(self, jobs: List[Job]) -> DownloadStream:
+    async def download_stream(
+        self, jobs: List[Job], headers: Optional[Dict[str, str]] = None
+    ) -> DownloadStream:
         """Like `download_all`, but yields each summary as soon as its download ends.
 
         Summaries come in completion order: tell them apart by `url`.

@@ -1,7 +1,9 @@
 use anyhow::Context;
 use futures::stream::{self, StreamExt};
 use indicatif::ProgressBar;
-use reqwest::header::{ACCEPT_RANGES, CONTENT_LENGTH, IF_RANGE, RANGE};
+use reqwest::header::{
+    HeaderMap, HeaderName, HeaderValue, ACCEPT_RANGES, CONTENT_LENGTH, IF_RANGE, RANGE,
+};
 use reqwest::StatusCode;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -193,6 +195,11 @@ pub struct DownloadJob {
     pub output_path: Option<PathBuf>,
     /// A list of verifiers to run after download completes.
     pub verifiers: Vec<Arc<dyn Verifier>>,
+    /// Extra request headers, such as `Authorization` for an API: `(name, value)` pairs, sent
+    /// with every request of the download (`HEAD`, and every `GET`). Never written to logs,
+    /// summaries or the saved state. A redirect to another host drops `Authorization` and
+    /// `Cookie`, not the other headers.
+    pub headers: Vec<(String, String)>,
 }
 
 impl DownloadJob {
@@ -211,6 +218,15 @@ impl std::fmt::Debug for DownloadJob {
             .field("url", &self.url)
             .field("output_path", &self.output_path)
             .field("verifiers", &format!("{} verifiers", self.verifiers.len()))
+            // Names only: values may be secrets.
+            .field(
+                "headers",
+                &self
+                    .headers
+                    .iter()
+                    .map(|(name, _)| name)
+                    .collect::<Vec<_>>(),
+            )
             .finish()
     }
 }
@@ -221,6 +237,7 @@ pub struct DownloadJobBuilder {
     output_path: Option<PathBuf>,
     output_dir: Option<PathBuf>,
     verifiers: Vec<Arc<dyn Verifier>>,
+    headers: Vec<(String, String)>,
 }
 
 impl DownloadJobBuilder {
@@ -231,7 +248,16 @@ impl DownloadJobBuilder {
             output_path: None,
             output_dir: None,
             verifiers: Vec::new(),
+            headers: Vec::new(),
         }
+    }
+
+    /// Add a request header, such as `("Authorization", "Bearer <token>")`: see
+    /// [`DownloadJob::headers`]. A name or value that is not a valid header fails the download
+    /// at once, without retries.
+    pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.headers.push((name.into(), value.into()));
+        self
     }
 
     /// Set an explicit output path.
@@ -277,6 +303,7 @@ impl DownloadJobBuilder {
             url: self.url,
             output_path: final_path,
             verifiers: self.verifiers,
+            headers: self.headers,
         }
     }
 }
@@ -317,6 +344,24 @@ pub struct DownloadTask {
     pub save_state_interval: Duration,
     pub force: bool,
     pub(crate) tracker: Arc<std::sync::Mutex<ResumeTracker>>,
+    /// The job's headers, checked (see [`job_headers`]).
+    pub(crate) headers: HeaderMap,
+}
+
+/// The job's headers as a `HeaderMap`, or the error naming the invalid one (its value is not
+/// shown: it may be a secret).
+pub(crate) fn job_headers(job: &DownloadJob) -> anyhow::Result<HeaderMap> {
+    let mut map = HeaderMap::new();
+    for (name, value) in &job.headers {
+        let header_name = HeaderName::from_bytes(name.as_bytes())
+            .map_err(|_| anyhow::anyhow!("invalid header name {name:?}"))?;
+        let mut header_value = HeaderValue::from_str(value)
+            .map_err(|_| anyhow::anyhow!("invalid value for header {name:?}"))?;
+        // Kept out of any debug output of the HTTP stack.
+        header_value.set_sensitive(true);
+        map.append(header_name, header_value);
+    }
+    Ok(map)
 }
 
 impl DownloadTask {
@@ -331,6 +376,7 @@ impl DownloadTask {
         save_state_interval: Duration,
         force: bool,
         tracker: Arc<std::sync::Mutex<ResumeTracker>>,
+        headers: HeaderMap,
     ) -> Self {
         Self {
             job,
@@ -347,6 +393,7 @@ impl DownloadTask {
             save_state_interval,
             force,
             tracker,
+            headers,
         }
     }
 
@@ -369,8 +416,10 @@ impl DownloadTask {
             let _permit = self.global_semaphore.acquire().await?;
             self.client
                 .head(&url)
+                .headers(self.headers.clone())
                 .send()
                 .await
+                .map_err(reqwest::Error::without_url)
                 .context("Failed HEAD request")?
         };
         // A transient error (408, 429, 5xx) fails the attempt, to be retried: falling back to
@@ -653,8 +702,10 @@ impl DownloadTask {
         let mut response = self
             .client
             .get(&self.job.url)
+            .headers(self.headers.clone())
             .send()
             .await
+            .map_err(reqwest::Error::without_url)
             .context("Failed GET request")?;
         if !response.status().is_success() {
             return Err(
@@ -666,7 +717,11 @@ impl DownloadTask {
             .await
             .context("Failed to create file")?;
 
-        while let Some(chunk) = response.chunk().await? {
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(reqwest::Error::without_url)?
+        {
             let len = chunk.len() as u64;
             file.write_all(&chunk).await?;
             if let Some(pb) = &self.pb {
@@ -828,6 +883,7 @@ impl DownloadTask {
             let state_path_clone = state_path.to_path_buf();
             let if_range = if_range.clone();
             let tracker = self.tracker.clone();
+            let headers = self.headers.clone();
 
             // Plain futures rather than `tokio::spawn`: when one segment fails, dropping the
             // stream cancels the others, so no detached task keeps writing into the file
@@ -844,13 +900,20 @@ impl DownloadTask {
                 let _permit = semaphore.acquire().await.expect("Semaphore closed");
 
                 let range_header = format!("bytes={}-{}", start, end);
-                let mut request = client.get(&url).header(RANGE, range_header);
+                let mut request = client
+                    .get(&url)
+                    .headers(headers)
+                    .header(RANGE, range_header);
                 // If the file changed since the download started, the server then answers 200
                 // with the whole new file instead of a range of it (handled as `RangeIgnored`).
                 if let Some(validator) = &if_range {
                     request = request.header(IF_RANGE, validator.as_str());
                 }
-                let resp = request.send().await.context("Failed to download chunk")?;
+                let resp = request
+                    .send()
+                    .await
+                    .map_err(reqwest::Error::without_url)
+                    .context("Failed to download chunk")?;
 
                 // Only 206 means the server honoured the range. A 200 carries the whole file:
                 // writing it at `start` would corrupt the following segments.
@@ -877,7 +940,7 @@ impl DownloadTask {
                 let mut received = 0u64;
                 let mut stream = resp.bytes_stream();
                 while let Some(item) = stream.next().await {
-                    let chunk_data = item?;
+                    let chunk_data = item.map_err(reqwest::Error::without_url)?;
                     let len = chunk_data.len() as u64;
                     // Never write past the segment: that would overwrite the next one.
                     if received + len > expected {
