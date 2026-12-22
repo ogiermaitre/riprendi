@@ -1,12 +1,15 @@
 //! Downloads through an authenticated API that redirects every GET to a short-lived signed URL
-//! on another host, as the Wikimedia Enterprise API does (issue #19): the token is sent to the
-//! API only, every chunk gets a fresh signed URL, and an expired token fails cleanly.
+//! on another host, as the Wikimedia Enterprise API does (issues #19 and #24): the token is sent
+//! to the API only, the chunks share a signed URL until it is refused, and an expired token fails
+//! cleanly.
 
 use riprendi::{DownloadJobBuilder, DownloadStatus, SessionBuilder};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 /// 45 bytes: with 10-byte chunks, the download is split into 5 segments.
@@ -20,7 +23,9 @@ struct Api {
     storage: String,
     tokens: Vec<&'static str>,
     valid_gets: usize,
-    gets: AtomicUsize,
+    /// Time taken to answer a GET.
+    delay: Duration,
+    gets: Arc<AtomicUsize>,
     signatures: Arc<AtomicUsize>,
 }
 
@@ -48,6 +53,7 @@ impl Respond for Api {
         let sig = self.signatures.fetch_add(1, Ordering::SeqCst);
         ResponseTemplate::new(307)
             .insert_header("Location", format!("{}/file.bin?sig={sig}", self.storage))
+            .set_delay(self.delay)
     }
 }
 
@@ -57,15 +63,38 @@ struct Seen {
     authorization: bool,
     range: Option<String>,
     if_range: Option<String>,
+    status: u16,
 }
 
-/// The storage host: serves ranges of `BODY`; a signed URL works once (a second use gets 403,
-/// like an expired one); a request carrying `Authorization` gets 400, as S3 answers when both
+/// The storage host: serves ranges of `BODY`; a signed URL works `max_uses` times (then it gets
+/// `refusal`, like an expired one); a request carrying `Authorization` gets 400, as S3 answers when both
 /// auth mechanisms are present.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct Storage {
+    max_uses: usize,
+    refusal: u16,
     used: Arc<Mutex<Vec<String>>>,
     seen: Arc<Mutex<Vec<Seen>>>,
+}
+
+impl Storage {
+    fn new(max_uses: usize, refusal: u16) -> Self {
+        Self {
+            max_uses,
+            refusal,
+            used: Arc::default(),
+            seen: Arc::default(),
+        }
+    }
+
+    fn seen(&self) -> Vec<Seen> {
+        self.seen.lock().unwrap().clone()
+    }
+
+    /// The number of requests answered with a chunk.
+    fn served(&self) -> usize {
+        self.seen().iter().filter(|s| s.status == 206).count()
+    }
 }
 
 impl Respond for Storage {
@@ -77,54 +106,64 @@ impl Respond for Storage {
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_string)
         };
-        self.seen.lock().unwrap().push(Seen {
-            authorization: header("authorization").is_some(),
-            range: header("range"),
-            if_range: header("if-range"),
-        });
-        if header("authorization").is_some() {
-            return ResponseTemplate::new(400);
-        }
+        let (authorization, range, if_range) = (
+            header("authorization").is_some(),
+            header("range"),
+            header("if-range"),
+        );
         let sig = request.url.query().unwrap_or_default().to_string();
-        {
+        let refused = {
             let mut used = self.used.lock().unwrap();
-            if used.contains(&sig) {
-                return ResponseTemplate::new(403);
-            }
-            used.push(sig);
-        }
-        let response = |status: u16, body: &[u8]| {
-            ResponseTemplate::new(status)
-                .insert_header("Accept-Ranges", "bytes")
-                .insert_header("ETag", ETAG)
-                .insert_header("Content-Length", body.len().to_string())
-                .set_body_bytes(body.to_vec())
+            used.push(sig.clone());
+            used.iter().filter(|u| **u == sig).count() > self.max_uses
         };
-        let range = header("range");
-        let applies = header("if-range").is_none_or(|v| v == ETAG);
-        match range.as_deref().and_then(|r| r.strip_prefix("bytes=")) {
+        let applies = if_range.as_deref().is_none_or(|v| v == ETAG);
+        let (status, body) = match range.as_deref().and_then(|r| r.strip_prefix("bytes=")) {
+            _ if authorization => (400, &b""[..]),
+            _ if refused => (self.refusal, &b""[..]),
             Some(r) if applies => {
                 let (start, end) = r.split_once('-').unwrap();
                 let (start, end): (usize, usize) = (start.parse().unwrap(), end.parse().unwrap());
-                response(206, &BODY[start..=end])
+                (206, &BODY[start..=end])
             }
-            _ => response(200, BODY),
-        }
+            _ => (200, BODY),
+        };
+        self.seen.lock().unwrap().push(Seen {
+            authorization,
+            range,
+            if_range,
+            status,
+        });
+        ResponseTemplate::new(status)
+            .insert_header("Accept-Ranges", "bytes")
+            .insert_header("ETag", ETAG)
+            .insert_header("Content-Length", body.len().to_string())
+            .set_body_bytes(body.to_vec())
     }
 }
 
-/// An API and its storage host. Returns (api, storage, the storage's record).
+/// An API and its storage host.
+struct Servers {
+    api: MockServer,
+    _storage_server: MockServer,
+    storage: Storage,
+    /// The number of GETs the API received with a valid token.
+    api_gets: Arc<AtomicUsize>,
+}
+
 async fn servers(
     tokens: Vec<&'static str>,
     valid_gets: usize,
-) -> (MockServer, MockServer, Storage) {
+    delay: Duration,
+    storage: Storage,
+) -> Servers {
     let storage_server = MockServer::start().await;
-    let storage = Storage::default();
     Mock::given(wiremock::matchers::any())
         .respond_with(storage.clone())
         .mount(&storage_server)
         .await;
     let api = MockServer::start().await;
+    let api_gets = Arc::new(AtomicUsize::new(0));
     Mock::given(wiremock::matchers::path(
         "/v2/snapshots/simplewiki/download",
     ))
@@ -132,12 +171,18 @@ async fn servers(
         storage: storage_server.uri(),
         tokens,
         valid_gets,
-        gets: AtomicUsize::new(0),
+        delay,
+        gets: api_gets.clone(),
         signatures: Arc::new(AtomicUsize::new(0)),
     })
     .mount(&api)
     .await;
-    (api, storage_server, storage)
+    Servers {
+        api,
+        _storage_server: storage_server,
+        storage,
+        api_gets,
+    }
 }
 
 async fn temp_dir(name: &str) -> PathBuf {
@@ -169,13 +214,21 @@ fn session() -> riprendi::Session {
         .unwrap()
 }
 
-#[tokio::test]
-async fn test_segmented_download_through_redirects_to_one_shot_urls() {
-    let (api, _storage_server, storage) = servers(vec!["good"], usize::MAX).await;
-    let dir = temp_dir("segmented").await;
+/// Downloads through `servers` with `connections`, and checks what every case has in common.
+async fn download_ok(servers: &Servers, name: &str, connections: usize) {
+    let dir = temp_dir(name).await;
     let output = dir.join("file.bin");
+    let session = SessionBuilder::new()
+        .chunk_size(10)
+        .global_max_connections(connections)
+        .retries(0)
+        .build()
+        .unwrap();
 
-    let summary = session().execute(job(&api, &output, "good")).await.unwrap();
+    let summary = session
+        .execute(job(&servers.api, &output, "good"))
+        .await
+        .unwrap();
 
     assert_eq!(
         summary.status,
@@ -185,27 +238,158 @@ async fn test_segmented_download_through_redirects_to_one_shot_urls() {
     );
     assert_eq!(summary.retries, 0);
     assert_eq!(tokio::fs::read(&output).await.unwrap(), BODY);
-    let seen = storage.seen.lock().unwrap().clone();
-    assert_eq!(seen.len(), 5, "one storage request per chunk: {seen:?}");
-    for s in &seen {
+    assert_eq!(servers.storage.served(), 5, "each chunk once");
+    for s in &servers.storage.seen() {
         assert!(
             !s.authorization,
-            "the token must not follow the redirect: {s:?}"
+            "the token must not reach the storage host: {s:?}"
         );
-        assert!(s.range.is_some(), "Range must follow the redirect: {s:?}");
+        assert!(s.range.is_some(), "Range must be sent: {s:?}");
         assert_eq!(
             s.if_range.as_deref(),
             Some(ETAG),
-            "If-Range must follow: {s:?}"
+            "If-Range must be sent: {s:?}"
         );
     }
     let _ = tokio::fs::remove_dir_all(&dir).await;
 }
 
 #[tokio::test]
+async fn test_one_api_call_when_the_signed_url_stays_valid() {
+    // The API is slow enough for every connection to be ready before its first answer.
+    let delay = Duration::from_millis(100);
+    for connections in [1, 5] {
+        let storage = Storage::new(usize::MAX, 403);
+        let servers = servers(vec!["good"], usize::MAX, delay, storage).await;
+        download_ok(&servers, &format!("valid_url_{connections}"), connections).await;
+        assert_eq!(servers.api_gets.load(Ordering::SeqCst), 1);
+        assert_eq!(servers.storage.seen().len(), 5);
+    }
+}
+
+#[tokio::test]
+async fn test_refused_signed_url_is_renewed_without_a_retry() {
+    for refusal in [401, 403, 404, 410] {
+        // One connection: 2 chunks, a refusal, 2 chunks, a refusal, 1 chunk.
+        let storage = Storage::new(2, refusal);
+        let servers = servers(vec!["good"], usize::MAX, Duration::ZERO, storage).await;
+        download_ok(&servers, &format!("renewed_{refusal}"), 1).await;
+        assert_eq!(servers.api_gets.load(Ordering::SeqCst), 3);
+        assert_eq!(servers.storage.seen().len(), 7);
+    }
+}
+
+#[tokio::test]
+async fn test_one_shot_signed_urls_with_several_connections() {
+    let storage = Storage::new(1, 403);
+    let servers = servers(vec!["good"], usize::MAX, Duration::ZERO, storage).await;
+    download_ok(&servers, "one_shot", 5).await;
+    assert_eq!(servers.api_gets.load(Ordering::SeqCst), 5);
+}
+
+#[tokio::test]
+async fn test_waiting_for_the_signed_url_leaves_the_connections_to_other_downloads() {
+    let delay = Duration::from_secs(2);
+    let storage = Storage::new(usize::MAX, 403);
+    let slow = servers(vec!["good"], usize::MAX, delay, storage).await;
+    let storage = Storage::new(usize::MAX, 403);
+    let fast = servers(vec!["good"], usize::MAX, Duration::ZERO, storage).await;
+    let dir = temp_dir("free_connections").await;
+    let session = session(); // 2 connections
+
+    let first = session.execute(job(&slow.api, &dir.join("slow.bin"), "good"));
+    let second = async {
+        // Once the first download is waiting for its API.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let start = Instant::now();
+        let summary = session
+            .execute(job(&fast.api, &dir.join("fast.bin"), "good"))
+            .await;
+        (summary, start.elapsed())
+    };
+    let (first, (second, elapsed)) = tokio::join!(first, second);
+
+    assert_eq!(first.unwrap().status, DownloadStatus::Downloaded);
+    assert_eq!(second.unwrap().status, DownloadStatus::Downloaded);
+    assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+}
+
+/// Reads one request (without body) and returns its head, or `None` once the client is gone.
+async fn read_request(socket: &mut TcpStream) -> Option<String> {
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        head.push(socket.read_u8().await.ok()?);
+    }
+    Some(String::from_utf8(head).unwrap())
+}
+
+#[tokio::test]
+async fn test_other_chunks_start_before_the_first_one_is_complete() {
+    // Two chunks. The server sends the headers of each at once, and the bodies only when both
+    // have been requested: waiting for the first body before the second request would block.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let both_requested = Arc::new(tokio::sync::Barrier::new(2));
+    let api_gets = Arc::new(AtomicUsize::new(0));
+    let gets = api_gets.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let (both_requested, gets) = (both_requested.clone(), gets.clone());
+            tokio::spawn(async move {
+                while let Some(head) = read_request(&mut socket).await {
+                    let (response, body) = if head.starts_with("HEAD") {
+                        ("200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: 20", "")
+                    } else if head.starts_with("GET /api") {
+                        gets.fetch_add(1, Ordering::SeqCst);
+                        (
+                            "307 Temporary Redirect\r\nLocation: /signed\r\nContent-Length: 0",
+                            "",
+                        )
+                    } else {
+                        ("206 Partial Content\r\nContent-Length: 10", "0123456789")
+                    };
+                    let response = format!("HTTP/1.1 {response}\r\n\r\n");
+                    socket.write_all(response.as_bytes()).await.unwrap();
+                    if !body.is_empty() {
+                        both_requested.wait().await;
+                        socket.write_all(body.as_bytes()).await.unwrap();
+                    }
+                }
+            });
+        }
+    });
+    let dir = temp_dir("early_start").await;
+    let output = dir.join("file.bin");
+    let job = DownloadJobBuilder::new(format!("http://{address}/api"))
+        .output_path(&output)
+        .build();
+
+    let summary = tokio::time::timeout(Duration::from_secs(5), session().execute(job))
+        .await
+        .expect("the second chunk waits for the first one to complete")
+        .unwrap();
+
+    assert_eq!(
+        summary.status,
+        DownloadStatus::Downloaded,
+        "{:?}",
+        summary.error
+    );
+    assert_eq!(
+        tokio::fs::read(&output).await.unwrap(),
+        b"01234567890123456789"
+    );
+    assert_eq!(api_gets.load(Ordering::SeqCst), 1);
+    server.abort();
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+}
+
+#[tokio::test]
 async fn test_expired_token_fails_at_once_and_a_new_token_resumes() {
-    // The token stops working after two chunks.
-    let (api, _storage_server, _storage) = servers(vec!["old", "new"], 2).await;
+    // A signed URL serves one chunk, and the token stops working after two signed URLs.
+    let old = servers(vec!["old"], 2, Duration::ZERO, Storage::new(1, 403)).await;
     let dir = temp_dir("expired_token").await;
     let output = dir.join("file.bin");
 
@@ -218,7 +402,7 @@ async fn test_expired_token_fails_at_once_and_a_new_token_resumes() {
         .save_state_interval(Duration::from_secs(3600))
         .build()
         .unwrap()
-        .execute(job(&api, &output, "old"))
+        .execute(job(&old.api, &output, "old"))
         .await
         .unwrap();
 
@@ -229,20 +413,25 @@ async fn test_expired_token_fails_at_once_and_a_new_token_resumes() {
         "{failed:?}"
     );
     assert!(start.elapsed() < Duration::from_secs(5));
+    assert!(!failed.error.as_deref().unwrap().contains("sig="));
+    let state = tokio::fs::read(state_path(&output))
+        .await
+        .expect("the state is kept for the next run");
     assert!(
-        state_path(&output).exists(),
-        "the state is kept for the next run"
+        !String::from_utf8_lossy(&state).contains("sig="),
+        "the signed URL must not be saved"
     );
 
     // A new run with a fresh token (and a fresh API session) resumes.
-    let (api2, _storage2, storage2) = servers(vec!["new"], usize::MAX).await;
+    let new = servers(
+        vec!["new"],
+        usize::MAX,
+        Duration::ZERO,
+        Storage::new(usize::MAX, 403),
+    )
+    .await;
     let resumed = session()
-        .execute(
-            DownloadJobBuilder::new(format!("{}/v2/snapshots/simplewiki/download", api2.uri()))
-                .output_path(&output)
-                .header("Authorization", "Bearer new")
-                .build(),
-        )
+        .execute(job(&new.api, &output, "new"))
         .await
         .unwrap();
     // Another port is another origin: resumed as from a mirror, on size and Last-Modified.
@@ -254,17 +443,15 @@ async fn test_expired_token_fails_at_once_and_a_new_token_resumes() {
     );
     assert_eq!(resumed.resumed_bytes, 20);
     assert_eq!(tokio::fs::read(&output).await.unwrap(), BODY);
-    assert_eq!(
-        storage2.seen.lock().unwrap().len(),
-        3,
-        "only the missing chunks"
-    );
+    assert_eq!(new.storage.seen().len(), 3, "only the missing chunks");
     let _ = tokio::fs::remove_dir_all(&dir).await;
 }
 
 #[tokio::test]
 async fn test_invalid_header_fails_without_any_request() {
-    let (api, _storage_server, storage) = servers(vec!["good"], usize::MAX).await;
+    let storage = Storage::new(usize::MAX, 403);
+    let servers = servers(vec!["good"], usize::MAX, Duration::ZERO, storage).await;
+    let api = &servers.api;
     let dir = temp_dir("invalid_header").await;
     let output = dir.join("file.bin");
     let job = DownloadJobBuilder::new(format!("{}/v2/snapshots/simplewiki/download", api.uri()))
@@ -282,7 +469,7 @@ async fn test_invalid_header_fails_without_any_request() {
         "the value must not be shown: {error}"
     );
     assert!(api.received_requests().await.unwrap().is_empty());
-    assert!(storage.seen.lock().unwrap().is_empty());
+    assert!(servers.storage.seen().is_empty());
     let _ = tokio::fs::remove_dir_all(&dir).await;
 }
 

@@ -77,7 +77,7 @@ asyncio.run(main())
 | `read_timeout` | Seconds a request may wait for data (headers, or between two reads of the body) before the attempt fails. No limit on the total duration. | 60.0 |
 | `force_download` | Download again, ignoring existing files and saved states (status `Forced`). | `False` |
 
-`headers` (in `download`, `download_all` and `download_stream`) is a dict of request headers sent with every request of the call, such as `{"Authorization": f"Bearer {token}"}` for an API. For an API that redirects to short-lived signed URLs (Wikimedia Enterprise), pass the API URL: riprendi follows a fresh redirect for every chunk (see the riprendi README). Header values never appear in logs or summaries.
+`headers` (in `download`, `download_all` and `download_stream`) is a dict of request headers sent with every request of the call, such as `{"Authorization": f"Bearer {token}"}` for an API. For an API that redirects to short-lived signed URLs (Wikimedia Enterprise), pass the API URL: riprendi reuses the signed URL for all the chunks, and asks the API for a new one when it is refused (see the riprendi README). Header values and signed URLs never appear in logs or summaries.
 
 `hash` (in `download`, or as a third element of a job) is `algorithm:hex` with `md5`, `sha1` or `sha256`. A file that does not match is downloaded again once; if it still does not match, the download fails. A file that was already there is kept in that case. A malformed hash raises `ValueError` before anything is downloaded.
 

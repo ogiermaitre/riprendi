@@ -9,11 +9,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 use crate::naming::file_name_from_url;
 use crate::progress::Progress;
 use crate::retry::{HttpStatusError, VerificationFailed};
+use crate::route::{is_refusal, ChunkRoute, Step};
 use crate::state::{DownloadState, RemoteIdentity, STATE_VERSION};
 use crate::verifier::{LengthVerifier, Verifier, VerifyOutcome};
 
@@ -954,6 +955,71 @@ impl DownloadTask {
         }
     }
 
+    /// Requests one chunk, and returns its `206` response with the connection permit it uses.
+    ///
+    /// The first chunk asks the job's URL. If that redirects, the others go straight to the URL
+    /// it led to, until it is refused (a signed URL expires): one chunk then asks the job's URL
+    /// again. This is not a retry. An error from the job's URL itself fails the attempt.
+    async fn request_chunk(
+        &self,
+        route: &ChunkRoute,
+        range: &str,
+        if_range: Option<&str>,
+    ) -> anyhow::Result<(reqwest::Response, SemaphorePermit<'_>)> {
+        let mut permit = self.global_semaphore.acquire().await?;
+        loop {
+            let step = route.next();
+            let (request, target) = match &step {
+                Step::Wait => {
+                    // Without the permit: other downloads can use the connection meanwhile.
+                    drop(permit);
+                    route.wait().await;
+                    permit = self.global_semaphore.acquire().await?;
+                    continue;
+                }
+                Step::Ask | Step::Direct => {
+                    let request = self.client.get(&self.job.url);
+                    (request.headers(self.headers.clone()), None)
+                }
+                Step::Redirected(target) => {
+                    let request = self.client.get(target.url.clone());
+                    (request.headers(target.headers.clone()), Some(target))
+                }
+            };
+            let mut request = request.header(RANGE, range);
+            // If the file changed since the download started, the server then answers 200
+            // with the whole new file instead of a range of it (handled as `RangeIgnored`).
+            if let Some(validator) = if_range {
+                request = request.header(IF_RANGE, validator);
+            }
+            let resp = send(request)
+                .await
+                .map_err(reqwest::Error::without_url)
+                .context("Failed to download chunk")?;
+
+            // Only 206 means the server honoured the range. A 200 carries the whole file:
+            // writing it at the chunk's offset would corrupt the following segments.
+            match (resp.status(), target) {
+                (StatusCode::PARTIAL_CONTENT, _) => {
+                    if matches!(step, Step::Ask) {
+                        route.answered(&self.job.url, &self.headers, resp.url());
+                    }
+                    return Ok((resp, permit));
+                }
+                (StatusCode::OK, _) => return Err(RangeIgnored.into()),
+                (status, Some(target)) if is_refusal(status) => {
+                    tracing::debug!(%status, "kept redirect refused: asking the job's URL again");
+                    route.refused(target);
+                }
+                (status, _) => {
+                    return Err(
+                        HttpStatusError::new("Chunk download", status, resp.headers()).into(),
+                    )
+                }
+            }
+        }
+    }
+
     /// Orchestrates segmented parallel downloads.
     /// Uses bounded concurrency to prevent spawning too many tasks.
     async fn download_segmented(
@@ -983,6 +1049,7 @@ impl DownloadTask {
         // ready to take each permit as soon as one is released.
         let max_concurrent_tasks = std::cmp::max(self.concurrency_limit * 2, 32);
 
+        let route = ChunkRoute::new();
         let tasks = stream::iter(0..chunks_count).map(|i| {
             let start = i * chunk_size;
             let end = std::cmp::min(start + chunk_size - 1, total_len - 1);
@@ -993,16 +1060,13 @@ impl DownloadTask {
                 false
             };
 
-            let client = self.client.clone();
-            let url = self.job.url.clone();
-            let semaphore = self.global_semaphore.clone();
+            let route = &route;
             let path_clone = path.to_path_buf();
             let pb_clone = self.pb.clone();
             let state_clone = state.clone();
             let state_path_clone = state_path.to_path_buf();
             let if_range = if_range.clone();
             let tracker = self.tracker.clone();
-            let headers = self.headers.clone();
 
             // Plain futures rather than `tokio::spawn`: when one segment fails, dropping the
             // stream cancels the others, so no detached task keeps writing into the file
@@ -1015,35 +1079,11 @@ impl DownloadTask {
                     return Ok::<(), anyhow::Error>(());
                 }
 
-                // Limit concurrent connections using the global semaphore
-                let _permit = semaphore.acquire().await.expect("Semaphore closed");
-
-                let range_header = format!("bytes={}-{}", start, end);
-                let mut request = client
-                    .get(&url)
-                    .headers(headers)
-                    .header(RANGE, range_header);
-                // If the file changed since the download started, the server then answers 200
-                // with the whole new file instead of a range of it (handled as `RangeIgnored`).
-                if let Some(validator) = &if_range {
-                    request = request.header(IF_RANGE, validator.as_str());
-                }
-                let resp = send(request)
-                    .await
-                    .map_err(reqwest::Error::without_url)
-                    .context("Failed to download chunk")?;
-
-                // Only 206 means the server honoured the range. A 200 carries the whole file:
-                // writing it at `start` would corrupt the following segments.
-                match resp.status() {
-                    StatusCode::PARTIAL_CONTENT => {}
-                    StatusCode::OK => return Err(RangeIgnored.into()),
-                    status => {
-                        return Err(
-                            HttpStatusError::new("Chunk download", status, resp.headers()).into(),
-                        )
-                    }
-                }
+                let range = format!("bytes={}-{}", start, end);
+                // The permit is held until the chunk is written.
+                let (resp, _permit) = self
+                    .request_chunk(route, &range, if_range.as_deref())
+                    .await?;
 
                 // Each segment opens its own handle, so segments write at their offsets independently.
                 let mut file = tokio::fs::OpenOptions::new()
