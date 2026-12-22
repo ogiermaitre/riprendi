@@ -45,6 +45,27 @@ jobs:
       # Unit, integration and doctests (README examples included) of the core crate.
       - run: cargo test -p riprendi --locked
 
+  python:
+    name: Python bindings
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: riprendi-py
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # The oldest Python supported.
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.10"
+      - run: pip install uv
+      - run: uv sync --locked --no-install-project
+      - run: uv run --no-sync maturin develop --locked
+      - run: uv run --no-sync pytest
+      # The hand-written `.pyi` against the module.
+      - run: uv run --no-sync python -m mypy.stubtest riprendi
+
   msrv:
     name: build with the declared rust-version
     runs-on: ubuntu-latest

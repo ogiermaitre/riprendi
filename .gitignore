@@ -1,6 +1,8 @@
 /target/
 /tmp/
 *-darwin.so
+*.abi3.so
+*.pyd
 *.pyc
 .DS_Store
 /sandbox/
