@@ -21,7 +21,7 @@ jobs:
     name: tag matches the crate versions
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # The Python package takes its version from riprendi-py/Cargo.toml.
       - name: Compare the tag with both crates
         run: |
@@ -55,13 +55,13 @@ jobs:
           - { name: macos-aarch64, runner: macos-latest, target: aarch64 }
           - { name: windows-x64, runner: windows-latest, target: x64 }
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # The oldest Python the abi3 wheel serves: the build uses it, and so does the test.
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.10"
       - name: Build the wheel
-        uses: PyO3/maturin-action@v1
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           working-directory: riprendi-py
           target: ${{ matrix.platform.target }}
@@ -75,7 +75,7 @@ jobs:
           if [ -d "$RUNNER_TEMP/venv/Scripts" ]; then bin="$RUNNER_TEMP/venv/Scripts"; else bin="$RUNNER_TEMP/venv/bin"; fi
           "$bin/python" -m pip install --pre --no-index --find-links riprendi-py/dist riprendi
           "$bin/python" -c "import riprendi; riprendi.Session(); print('riprendi imports')"
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist-${{ matrix.platform.name }}
           path: riprendi-py/dist
@@ -84,14 +84,14 @@ jobs:
     name: sdist
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Build the sdist
-        uses: PyO3/maturin-action@v1
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           working-directory: riprendi-py
           command: sdist
           args: --out dist
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist-sdist
           path: riprendi-py/dist
@@ -108,12 +108,12 @@ jobs:
     permissions:
       id-token: write
     steps:
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: dist-*
           path: dist
           merge-multiple: true
-      - uses: pypa/gh-action-pypi-publish@release/v1
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
 
   crates-io:
     name: publish on crates.io
@@ -127,8 +127,10 @@ jobs:
     permissions:
       id-token: write
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
       # crates.io accepts trusted publishing only for a crate that already exists, so the
       # first version is published by hand: skip a version that is already there.
       - name: Is this version already on crates.io?
@@ -140,7 +142,7 @@ jobs:
             "https://crates.io/api/v1/crates/riprendi/$version")
           echo "status $status for riprendi $version"
           if [ "$status" = 200 ]; then echo "exists=true" >> "$GITHUB_OUTPUT"; fi
-      - uses: rust-lang/crates-io-auth-action@v1
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
         if: steps.published.outputs.exists != 'true'
         id: auth
       - if: steps.published.outputs.exists != 'true'
