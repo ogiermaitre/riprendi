@@ -65,12 +65,12 @@ asyncio.run(main())
 | `global_max_connections` | Maximum number of concurrent connections, across all downloads. | 10 |
 | `max_concurrent_downloads` | Downloads of a batch in progress at once, started in the order of the batch; 0 for no limit. Without a limit, all the files progress together and none is complete before the end. | 0 |
 | `chunk_size` | Chunk size in bytes for segmented downloads. | 5242880 (5 MiB) |
-| `save_state_interval` | Minimum seconds between two saves of the resume state. An interrupted download fetches again the chunks completed since the last save. | 5 |
+| `save_state_interval` | Minimum seconds between two saves of the resume state. A killed process fetches again what it received since the last save. | 5 |
 | `follow_redirects` | Follow HTTP redirects. | `True` |
 | `show_progress` | Show progress bars on the terminal. | `False` |
 | `show_summary` | Print a summary for each download. | `False` |
 | `verify_formats` | Decode `.gz` and `.bz2` files after download to check their content. | `False` |
-| `retries` | Retries in a row before a download is reported as failed. An attempt that adds completed chunks resets the count. | 5 |
+| `retries` | Retries in a row before a download is reported as failed. An attempt that completes a chunk or receives at least 1 MiB resets the count. | 5 |
 | `retry_wait` | Seconds before the first retry, doubled at each further failure in a row. | 10.0 |
 | `max_retry_wait` | Longest wait between two attempts, in seconds, the server's `Retry-After` included. | 300.0 |
 | `connect_timeout` | Seconds allowed to open a connection (DNS, TCP, TLS). | 30.0 |

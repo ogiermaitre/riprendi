@@ -1,5 +1,6 @@
 use reqwest::header::{HeaderMap, ETAG, LAST_MODIFIED};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime};
@@ -71,7 +72,7 @@ impl RemoteIdentity {
 /// Represents the persistent state of a segmented download.
 ///
 /// This struct is serialized to JSON (the `.riprendi` file) and saved periodically.
-/// It tracks which chunks have been successfully downloaded, allowing the process
+/// It tracks which chunks have been downloaded, and how far the others got, allowing the process
 /// to be killed and resumed later without losing progress. It records everything a
 /// chunk index depends on (sizes, remote file identity), so that a state written for
 /// another download is detected and discarded instead of marking unwritten bytes as done.
@@ -91,6 +92,13 @@ pub struct DownloadState {
     pub origin: Option<String>,
     /// Boolean vector tracking completion status of each chunk index.
     pub chunks_completed: Vec<bool>,
+    /// Bytes written so far, from the start of the chunk, for the chunks begun but not completed.
+    /// Never more than what is in the file: a hole would only be caught by a hash.
+    ///
+    /// Added without a new format version: riprendi 0.2.0 ignores it, and downloads these
+    /// chunks again.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub chunks_partial: BTreeMap<u64, u64>,
 
     #[serde(skip, default = "Instant::now")]
     pub last_saved: Instant,
@@ -106,6 +114,7 @@ impl DownloadState {
             remote,
             origin: Some(origin),
             chunks_completed: vec![false; total_size.div_ceil(chunk_size) as usize],
+            chunks_partial: BTreeMap::new(),
             last_saved: Instant::now(),
         }
     }
@@ -132,6 +141,10 @@ impl DownloadState {
             && self.total_size == total_size
             && self.chunk_size == chunk_size
             && self.chunks_completed.len() as u64 == total_size.div_ceil(chunk_size)
+            && self.chunks_partial.iter().all(|(i, received)| {
+                self.chunks_completed.get(*i as usize) == Some(&false)
+                    && *received < self.chunk_len(*i)
+            })
             && same_file
     }
 
@@ -146,28 +159,57 @@ impl DownloadState {
         moved
     }
 
-    /// Number of bytes in the chunks marked as done.
-    pub fn completed_bytes(&self) -> u64 {
-        self.chunks_completed
-            .iter()
-            .enumerate()
-            .filter(|(_, done)| **done)
-            .map(|(i, _)| {
-                let start = i as u64 * self.chunk_size;
-                (start + self.chunk_size).min(self.total_size) - start
-            })
-            .sum()
+    /// Length of chunk `index`: `chunk_size`, or less for the last one.
+    fn chunk_len(&self, index: u64) -> u64 {
+        self.chunk_size
+            .min(self.total_size.saturating_sub(index * self.chunk_size))
     }
 
-    /// End offset of the last chunk marked as done: the partial file must be at least this
-    /// long for the completed chunks to still be on disk.
-    pub fn completed_end(&self) -> u64 {
-        self.chunks_completed
-            .iter()
-            .rposition(|done| *done)
-            .map_or(0, |i| {
-                ((i as u64 + 1) * self.chunk_size).min(self.total_size)
-            })
+    /// Bytes of chunk `index` that are in the partial file, from its start.
+    pub fn received(&self, index: u64) -> u64 {
+        if self.chunks_completed[index as usize] {
+            self.chunk_len(index)
+        } else {
+            self.chunks_partial.get(&index).copied().unwrap_or(0)
+        }
+    }
+
+    /// Records that the first `received` bytes of chunk `index` are written to the partial
+    /// file. Returns whether the chunk is complete.
+    pub fn record(&mut self, index: u64, received: u64) -> bool {
+        let complete = received >= self.chunk_len(index);
+        if complete {
+            self.chunks_completed[index as usize] = true;
+        }
+        if complete || received == 0 {
+            self.chunks_partial.remove(&index);
+        } else {
+            self.chunks_partial.insert(index, received);
+        }
+        complete
+    }
+
+    /// Number of bytes recorded: completed chunks, and what unfinished ones have received.
+    pub fn recorded_bytes(&self) -> u64 {
+        let completed = (0u64..)
+            .zip(&self.chunks_completed)
+            .filter(|(_, done)| **done)
+            .map(|(i, _)| self.chunk_len(i));
+        completed.chain(self.chunks_partial.values().copied()).sum()
+    }
+
+    /// End offset of the last byte recorded: the partial file must be at least this long for
+    /// the recorded bytes to still be on disk.
+    pub fn recorded_end(&self) -> u64 {
+        let completed = self.chunks_completed.iter().rposition(|done| *done);
+        let partial = self.chunks_partial.last_key_value().map(|(i, _)| *i);
+        completed
+            .map(|i| i as u64)
+            .into_iter()
+            .chain(partial)
+            .map(|i| i * self.chunk_size + self.received(i))
+            .max()
+            .unwrap_or(0)
     }
 
     /// Attempts to load the download state from a JSON file at `path`.
@@ -209,5 +251,48 @@ impl DownloadState {
         .await??;
         self.last_saved = Instant::now();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 25 bytes in chunks of 10.
+    fn state() -> DownloadState {
+        DownloadState::new(25, 10, RemoteIdentity::default(), "https://a".into())
+    }
+
+    fn matches(state: &DownloadState) -> bool {
+        state.matches(25, 10, &RemoteIdentity::default(), "https://a")
+    }
+
+    #[test]
+    fn records_partial_and_completed_chunks() {
+        let mut s = state();
+        assert_eq!((s.recorded_bytes(), s.recorded_end()), (0, 0));
+        assert!(!s.record(1, 4));
+        assert_eq!((s.recorded_bytes(), s.recorded_end()), (4, 14));
+        assert!(s.record(0, 10));
+        assert_eq!((s.recorded_bytes(), s.recorded_end()), (14, 14));
+        assert!(s.record(2, 5), "the last chunk is shorter");
+        assert_eq!((s.recorded_bytes(), s.recorded_end()), (19, 25));
+        assert!(s.record(1, 10));
+        assert!(s.chunks_partial.is_empty());
+        assert_eq!(s.recorded_bytes(), 25);
+    }
+
+    #[test]
+    fn a_state_with_impossible_partial_chunks_does_not_match() {
+        let mut s = state();
+        s.record(0, 10);
+        s.record(1, 4);
+        assert!(matches(&s));
+        // A completed chunk, a full one, a short last one, one that does not exist.
+        for (index, received) in [(0, 3), (1, 10), (2, 5), (3, 1), (u64::MAX, 1)] {
+            let mut bad = s.clone();
+            bad.chunks_partial.insert(index, received);
+            assert!(!matches(&bad), "{index}: {received}");
+        }
     }
 }

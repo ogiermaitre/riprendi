@@ -7,8 +7,8 @@ use reqwest::header::{
 use reqwest::StatusCode;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncSeekExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Semaphore, SemaphorePermit};
 
 use crate::naming::file_name_from_url;
@@ -148,6 +148,49 @@ impl std::fmt::Display for DownloadSummary {
             }
         }
         write!(f, "-----------------")
+    }
+}
+
+/// How many bytes a chunk receives between two updates of the state: what a chunk cancelled by
+/// the failure of another one loses at most.
+const RECORD_BYTES: u64 = 1 << 20;
+
+/// Counts the bytes that have reached the file.
+///
+/// tokio's `File` may still hold a write in flight after `write_all` returns, and reports its
+/// error later: only a flush tells that the bytes are written.
+struct CountingWriter<W> {
+    inner: W,
+    /// Written before the last flush.
+    written: u64,
+    /// Handed to `inner` since.
+    pending: u64,
+}
+
+impl<W: AsyncWrite + Unpin> CountingWriter<W> {
+    fn new(inner: W) -> Self {
+        Self {
+            inner,
+            written: 0,
+            pending: 0,
+        }
+    }
+
+    async fn write(&mut self, data: &[u8]) -> std::io::Result<()> {
+        self.inner.write_all(data).await?;
+        self.pending += data.len() as u64;
+        Ok(())
+    }
+
+    fn pending(&self) -> u64 {
+        self.pending
+    }
+
+    /// Returns the number of bytes written since the start, once they all are.
+    async fn flush(&mut self) -> std::io::Result<u64> {
+        self.inner.flush().await?;
+        self.written += std::mem::take(&mut self.pending);
+        Ok(self.written)
     }
 }
 
@@ -369,15 +412,15 @@ impl DownloadJobBuilder {
 pub(crate) struct ResumeTracker {
     /// A state from a previous run was reused, and is still the basis of the download.
     pub resumed: bool,
-    /// Bytes that state marked as done.
+    /// Bytes that state recorded, unfinished chunks included.
     pub resumed_bytes: u64,
     /// Why a saved state was discarded, if one was (the first reason found).
     pub discarded_state: Option<String>,
     /// A state written or taken over by this session exists: loading it is a retry.
     pub state_owned: bool,
-    /// The most bytes the state has marked as done during this call.
+    /// The bytes recorded in the state when the download last made progress.
     pub high_water: u64,
-    /// The current attempt raised `high_water`: its failure does not count against the
+    /// The current attempt raised `high_water` (see [`ResumeTracker::record_progress`]): its failure does not count against the
     /// retries in a row. `high_water` only goes back to 0 when a complete file fails its
     /// checks and is downloaded again, which happens once: a download that keeps failing ends.
     pub progressed: bool,
@@ -387,6 +430,19 @@ pub(crate) struct ResumeTracker {
 }
 
 impl ResumeTracker {
+    /// The state now records `recorded` bytes, after a chunk was completed or received more data.
+    ///
+    /// Progress is a completed chunk, or [`RECORD_BYTES`] more, whatever the number of attempts
+    /// they took. Fewer bytes do not count: a server that cuts every response after a few bytes
+    /// would be asked again and again.
+    fn record_progress(&mut self, recorded: u64, completed: bool) {
+        let minimum = if completed { 1 } else { RECORD_BYTES };
+        if recorded >= self.high_water + minimum {
+            self.high_water = recorded;
+            self.progressed = true;
+        }
+    }
+
     /// The bytes of the previous run are not reused after all, for `reason`.
     fn forget_resume(&mut self, reason: &str) {
         if self.resumed {
@@ -640,8 +696,9 @@ impl DownloadTask {
                         let mut tracker = self.tracker.lock().unwrap();
                         if !tracker.state_owned {
                             // Left by a previous run: this session resumes it, unless that run
-                            // was killed before it saved a completed chunk (nothing to reuse).
-                            tracker.resumed_bytes = state.completed_bytes();
+                            // was killed before it saved anything (nothing to reuse).
+                            tracker.resumed_bytes = state.recorded_bytes();
+                            tracker.high_water = tracker.resumed_bytes;
                             tracker.resumed = tracker.resumed_bytes > 0;
                             tracker.state_owned = true;
                         }
@@ -864,7 +921,7 @@ impl DownloadTask {
 
     /// Loads the saved state if the download can resume from it: the state must describe
     /// this exact download (format version, sizes, remote file identity) and the partial
-    /// file must still hold every chunk marked as done. Any other state file is
+    /// file must still hold every byte recorded. Any other state file is
     /// deleted with a warning, so that a stale state never marks unwritten bytes as done.
     async fn load_resumable_state(
         &self,
@@ -880,7 +937,7 @@ impl DownloadTask {
                 "it does not match this download (size, chunk size or remote file changed)"
                     .to_string()
             }
-            Ok(Some(state)) if state.completed_end() > part_size => {
+            Ok(Some(state)) if state.recorded_end() > part_size => {
                 "the partial file is missing or truncated".to_string()
             }
             Ok(Some(mut state)) => {
@@ -1032,12 +1089,15 @@ impl DownloadTask {
         let chunk_size = self.chunk_size;
         let chunks_count = total_len.div_ceil(chunk_size);
 
-        // Snapshot taken once, to avoid locking inside the loop setup. The chunk count was
-        // checked when the state was loaded (`DownloadState::matches`).
-        let (completed_snapshot, if_range) = {
+        // Snapshot taken once, to avoid locking inside the loop setup.
+        let (received_snapshot, if_range) = {
             let s = state.lock().await;
+            if let Some(pb) = &self.pb {
+                // Set rather than added: a retry goes on with the bar of the failed attempt.
+                pb.set_position(s.recorded_bytes());
+            }
             (
-                s.chunks_completed.clone(),
+                (0..chunks_count).map(|i| s.received(i)).collect::<Vec<_>>(),
                 s.remote.if_range().map(str::to_string),
             )
         };
@@ -1054,11 +1114,8 @@ impl DownloadTask {
             let start = i * chunk_size;
             let end = std::cmp::min(start + chunk_size - 1, total_len - 1);
 
-            let is_completed = if (i as usize) < completed_snapshot.len() {
-                completed_snapshot[i as usize]
-            } else {
-                false
-            };
+            let expected = end - start + 1;
+            let already_received = received_snapshot[i as usize];
 
             let route = &route;
             let path_clone = path.to_path_buf();
@@ -1072,13 +1129,11 @@ impl DownloadTask {
             // stream cancels the others, so no detached task keeps writing into the file
             // while a retry or the single-stream fallback rewrites it.
             async move {
-                if is_completed {
-                    if let Some(pb) = &pb_clone {
-                        pb.inc(end - start + 1);
-                    }
+                if already_received == expected {
                     return Ok::<(), anyhow::Error>(());
                 }
 
+                let start = start + already_received;
                 let range = format!("bytes={}-{}", start, end);
                 // The permit is held until the chunk is written.
                 let (resp, _permit) = self
@@ -1093,27 +1148,65 @@ impl DownloadTask {
                     .context("Failed to open file for chunk")?;
 
                 file.seek(std::io::SeekFrom::Start(start)).await?;
+                let mut file = CountingWriter::new(file);
 
-                let expected = end - start + 1;
-                let mut received = 0u64;
+                // Records what the file holds of this chunk, and saves the state if the save
+                // interval has elapsed.
+                let record = |written: u64| {
+                    let (state, state_path) = (&state_clone, &state_path_clone);
+                    let tracker = &tracker;
+                    async move {
+                        let mut s = state.lock().await;
+                        let completed = s.record(i, already_received + written);
+                        tracker
+                            .lock()
+                            .unwrap()
+                            .record_progress(s.recorded_bytes(), completed);
+                        if s.last_saved.elapsed() >= save_interval {
+                            s.save_to_file(state_path).await?;
+                        }
+                        anyhow::Ok(())
+                    }
+                };
+
+                let mut received = already_received;
+                let mut last_recorded = Instant::now();
                 let mut stream = resp.bytes_stream();
-                while let Some(item) = stream.next().await {
-                    let chunk_data = item.map_err(reqwest::Error::without_url)?;
+                let ended = loop {
+                    let chunk_data = match stream.next().await {
+                        None => break Ok(()),
+                        Some(Err(e)) => break Err(e.without_url()),
+                        Some(Ok(chunk_data)) => chunk_data,
+                    };
                     let len = chunk_data.len() as u64;
                     // Never write past the segment: that would overwrite the next one.
                     if received + len > expected {
+                        // Not the range that was asked for: do not trust what came before.
+                        state_clone.lock().await.record(i, 0);
                         anyhow::bail!(
                             "Segment {} too long: expected {} bytes, server sent more",
                             i,
                             expected
                         );
                     }
-                    file.write_all(&chunk_data).await?;
+                    file.write(&chunk_data).await?;
                     received += len;
                     if let Some(pb) = &pb_clone {
                         pb.inc(len);
                     }
-                }
+                    if file.pending() >= RECORD_BYTES || last_recorded.elapsed() >= save_interval {
+                        record(file.flush().await?).await?;
+                        last_recorded = Instant::now();
+                    }
+                };
+                // Also when the response was cut: the next attempt goes on from there.
+                record(
+                    file.flush()
+                        .await
+                        .context("Failed to write chunk to disk")?,
+                )
+                .await?;
+                ended?;
                 if received != expected {
                     anyhow::bail!(
                         "Segment {} incomplete: expected {} bytes, received {}",
@@ -1121,32 +1214,6 @@ impl DownloadTask {
                         expected,
                         received
                     );
-                }
-                // tokio's `File` may still hold a write in flight after `write_all` returns;
-                // dropping it would lose that write's error. Flush before the chunk counts as done.
-                file.flush()
-                    .await
-                    .context("Failed to write chunk to disk")?;
-
-                // Record the chunk, and save the state if the save interval has elapsed.
-                {
-                    let mut s = state_clone.lock().await;
-                    if (i as usize) < s.chunks_completed.len() {
-                        s.chunks_completed[i as usize] = true;
-
-                        let done = s.completed_bytes();
-                        {
-                            let mut tracker = tracker.lock().unwrap();
-                            if done > tracker.high_water {
-                                tracker.high_water = done;
-                                tracker.progressed = true;
-                            }
-                        }
-
-                        if s.last_saved.elapsed() >= save_interval {
-                            s.save_to_file(&state_path_clone).await?;
-                        }
-                    }
                 }
 
                 Ok::<(), anyhow::Error>(())
@@ -1160,7 +1227,7 @@ impl DownloadTask {
             if let Err(e) = result {
                 // Cancels the other segments, and releases the state lock one of them may hold.
                 drop(stream);
-                // Keep the chunks completed since the last save: the retry resumes from them.
+                // Keep what was recorded since the last save: the retry resumes from there.
                 if let Err(save_error) = state.lock().await.save_to_file(state_path).await {
                     self.warn(&format!(
                         "could not save {}: {:#}",
@@ -1174,5 +1241,63 @@ impl DownloadTask {
 
         // Every chunk is done: a run killed during the checks resumes from there.
         state.lock().await.save_to_file(state_path).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    /// Like tokio's `File` on a full disk: accepts a write, and reports its failure later.
+    struct FailsOnFlush {
+        fail: bool,
+    }
+
+    impl AsyncWrite for FailsOnFlush {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            data: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Poll::Ready(Ok(data.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(if self.fail {
+                Err(std::io::ErrorKind::StorageFull.into())
+            } else {
+                Ok(())
+            })
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn bytes_of_a_failed_write_are_not_counted() {
+        let mut file = CountingWriter::new(FailsOnFlush { fail: false });
+        file.write(b"12345").await.unwrap();
+        assert_eq!(file.flush().await.unwrap(), 5);
+        file.inner.fail = true;
+        file.write(b"678").await.unwrap();
+        assert!(file.flush().await.is_err());
+        assert_eq!(file.written, 5);
+    }
+
+    #[test]
+    fn small_gains_add_up_to_progress() {
+        let mut tracker = ResumeTracker::default();
+        tracker.record_progress(RECORD_BYTES - 1, false);
+        assert!(!tracker.progressed);
+        tracker.record_progress(RECORD_BYTES, false);
+        assert!(std::mem::take(&mut tracker.progressed));
+        tracker.record_progress(RECORD_BYTES + 1, false);
+        assert!(!tracker.progressed);
+        tracker.record_progress(RECORD_BYTES + 2, true);
+        assert!(tracker.progressed, "a completed chunk is progress");
     }
 }

@@ -147,9 +147,9 @@ impl SessionBuilder {
 
     /// Set the minimum time between two saves of the resume state (default 5 s).
     ///
-    /// The state is written when the segmented download starts, then when a chunk completes
-    /// and at least this long has passed since the last save. An interrupted download
-    /// downloads again the chunks completed since the last save.
+    /// The state is written when the segmented download starts, then as data arrives, once at
+    /// least this long has passed since the last save. A process that is killed downloads again
+    /// what it received since the last save.
     pub fn save_state_interval(mut self, interval: Duration) -> Self {
         self.save_state_interval = interval;
         self
@@ -182,7 +182,7 @@ impl SessionBuilder {
     /// Set how many times in a row a failed download is retried before it is reported as
     /// failed (default 5).
     ///
-    /// An attempt that adds completed chunks to the saved state resets the count: a long
+    /// An attempt that completes a chunk or receives at least 1 MiB resets the count: a long
     /// download over a flaky connection fails only when it stops making progress. Permanent
     /// errors (404, 410 and other 4xx except 408 and 429, a redirect that is not followed, an
     /// invalid URL, an output directory that is missing or not writable) are not retried.
