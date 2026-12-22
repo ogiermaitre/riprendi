@@ -17,7 +17,7 @@ use crate::naming::file_name_from_url;
 use crate::progress::Progress;
 use crate::retry::{HttpStatusError, VerificationFailed};
 use crate::route::{is_refusal, ChunkRoute, Step};
-use crate::state::{DownloadState, RemoteIdentity, STATE_VERSION};
+use crate::state::{remove_state, DownloadState, RemoteIdentity, STATE_VERSION};
 use crate::verifier::{LengthVerifier, Verifier, VerifyOutcome};
 
 use serde::{Deserialize, Serialize, Serializer};
@@ -264,14 +264,6 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(suffix);
     path.with_file_name(name)
-}
-
-/// Removes the file at `path`, if there is one.
-async fn remove_if_exists(path: &Path) -> std::io::Result<()> {
-    match tokio::fs::remove_file(path).await {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        other => other,
-    }
 }
 
 /// Moves a download that riprendi 0.1 left unfinished to the current layout. That version wrote
@@ -736,7 +728,7 @@ impl DownloadTask {
                 // STRATEGY: Segmented Download (Multi-thread, Resumable)
                 // Force mode ignores any existing file, and any state a previous run saved.
                 if self.force && !self.tracker.lock().unwrap().state_owned {
-                    remove_if_exists(&state_path).await?;
+                    remove_state(&state_path).await?;
                 }
                 let state_existed = state_path.exists();
                 let part_size = tokio::fs::metadata(&part_path)
@@ -883,7 +875,7 @@ impl DownloadTask {
             tokio::fs::rename(&part_path, &output_path)
                 .await
                 .context("Failed to rename the downloaded file to its final name")?;
-            remove_if_exists(&state_path).await?;
+            remove_state(&state_path).await?;
         }
 
         if let Some(pb) = &self.pb {
@@ -923,7 +915,7 @@ impl DownloadTask {
             return;
         }
         let _ = tokio::fs::remove_file(path).await;
-        let _ = tokio::fs::remove_file(state_path).await;
+        let _ = remove_state(state_path).await;
         self.tracker
             .lock()
             .unwrap()
@@ -949,7 +941,7 @@ impl DownloadTask {
                 HttpStatusError::new("GET request", response.status(), response.headers()).into(),
             );
         }
-        remove_if_exists(state_path).await?;
+        remove_state(state_path).await?;
         let result = self.write_body(response, path).await;
         if result.is_err() {
             let _ = tokio::fs::remove_file(path).await;
@@ -1025,7 +1017,7 @@ impl DownloadTask {
             .unwrap()
             .discarded_state
             .get_or_insert(reason);
-        tokio::fs::remove_file(state_path).await?;
+        remove_state(state_path).await?;
         Ok(None)
     }
 
@@ -1062,7 +1054,7 @@ impl DownloadTask {
             Err(e) if e.is::<RangeIgnored>() => {
                 self.warn("server sent the whole file instead of a range (Range ignored, or file changed since the download started): falling back to a single stream");
                 // The partial state no longer describes anything: the file is rewritten whole.
-                remove_if_exists(state_path).await?;
+                remove_state(state_path).await?;
                 self.tracker
                     .lock()
                     .unwrap()
