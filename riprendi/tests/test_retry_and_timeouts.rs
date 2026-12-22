@@ -718,3 +718,32 @@ async fn test_a_read_only_directory_is_not_retried() {
         assert_eq!(summary.retries, 0, "{summary:?}");
     }
 }
+
+/// The duration covers every attempt and the waits between them, not the last attempt only
+/// (issue #31).
+#[tokio::test]
+async fn test_duration_includes_the_attempts_before_the_last() {
+    let mock = MockServer::start().await;
+    mount_file(&mock).await;
+    fail_range(&mock, "bytes=20-29", ResponseTemplate::new(503), 1).await;
+    let output = temp_dir("duration").await.join("file.bin");
+    let wait = Duration::from_millis(300);
+
+    let started = Instant::now();
+    let summary = session()
+        .retry_wait(wait)
+        .build()
+        .unwrap()
+        .download(format!("{}{ROUTE}", mock.uri()), Some(output.clone()))
+        .await
+        .unwrap();
+    let elapsed = started.elapsed();
+
+    assert_downloaded(&summary, &output).await;
+    assert_eq!(summary.retries, 1);
+    assert!(
+        wait <= summary.duration && summary.duration <= elapsed,
+        "{:?} out of {elapsed:?}",
+        summary.duration
+    );
+}

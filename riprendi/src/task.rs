@@ -49,7 +49,8 @@ pub struct DownloadSummary {
     /// The total size of the file in bytes, if known.
     #[serde(rename = "size")]
     pub total_size: Option<u64>,
-    /// How long the download took (wall time).
+    /// How long the download took (wall time), from the first attempt, waits between attempts
+    /// included. The checks of the last attempt are not counted.
     #[serde(
         serialize_with = "serialize_duration_as_ms",
         rename = "duration_ms",

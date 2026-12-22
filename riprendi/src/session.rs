@@ -342,6 +342,7 @@ impl Session {
         let tracker = Arc::new(std::sync::Mutex::new(ResumeTracker::default()));
 
         loop {
+            let previous_attempts = start_time.elapsed();
             let task = DownloadTask::new(
                 job.clone(),
                 self.client.clone(),
@@ -358,6 +359,8 @@ impl Session {
             match task.run().await {
                 Ok(mut summary) => {
                     summary.retries = attempts;
+                    // The task only timed its own attempt.
+                    summary.duration += previous_attempts;
 
                     if self.show_summary {
                         if let Some(mp) = &self.multi_progress {
