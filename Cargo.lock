@@ -1412,7 +1412,7 @@ dependencies = [
 
 [[package]]
 name = "riprendi"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "async-compression",
@@ -1440,7 +1440,7 @@ dependencies = [
 
 [[package]]
 name = "riprendi-py"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "futures",
  "log",
