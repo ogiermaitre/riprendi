@@ -948,6 +948,10 @@ impl DownloadTask {
         let mut file = tokio::fs::File::create(path)
             .await
             .context("Failed to create file")?;
+        if let Some(pb) = &self.pb {
+            // The file starts over, and so does the bar of a failed attempt.
+            pb.set_position(0);
+        }
 
         while let Some(chunk) = response
             .chunk()
@@ -1043,9 +1047,6 @@ impl DownloadTask {
         {
             Err(e) if e.is::<RangeIgnored>() => {
                 self.warn("server sent the whole file instead of a range (Range ignored, or file changed since the download started): falling back to a single stream");
-                if let Some(pb) = &self.pb {
-                    pb.set_position(0);
-                }
                 // The partial state no longer describes anything: the file is rewritten whole.
                 remove_if_exists(state_path).await?;
                 self.tracker
@@ -1334,6 +1335,37 @@ mod tests {
         file.write(b"678").await.unwrap();
         assert!(file.flush().await.is_err());
         assert_eq!(file.written, 5);
+    }
+
+    #[tokio::test]
+    async fn bar_of_a_single_stream_starts_over_with_the_file() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_string("0123456789"))
+            .mount(&server)
+            .await;
+        let dir = std::env::temp_dir().join("riprendi_single_stream_bar");
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let bar = ProgressBar::hidden();
+        let task = DownloadTask::new(
+            DownloadJobBuilder::new(server.uri()).build(),
+            reqwest::Client::new(),
+            Arc::new(Semaphore::new(1)),
+            1,
+            10,
+            Some(bar.clone()),
+            Duration::from_secs(5),
+            false,
+            Default::default(),
+            HeaderMap::new(),
+        );
+        // What a failed attempt left on the bar.
+        bar.inc(7);
+        task.download_single(&dir.join("f.part"), &dir.join("f.riprendi"))
+            .await
+            .unwrap();
+        assert_eq!(bar.position(), 10);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
     #[test]
