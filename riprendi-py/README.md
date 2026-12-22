@@ -85,6 +85,8 @@ In `download_all` and `download_stream`, two jobs that would write to the same f
 
 A download that fails after its retries does not raise: its summary has the status `DownloadStatus.Failed` and the reason in `error`. `RuntimeError` is raised only for errors outside the download itself. A permanent error (404, 410, other 4xx except 408 and 429) fails at once, without retries: a caller can then try another mirror. So do an invalid URL and an output directory that does not exist.
 
+Cancelling a download (`task.cancel()`, `asyncio.wait_for` that expires) stops it, and so does dropping the stream of `download_stream` before its end. The chunks recorded in the saved state are kept: downloading the same file again resumes from them.
+
 ## Warnings
 
 Warnings (a failed attempt and the wait before the next one, a saved state discarded, a server that ignores `Range`, a failed `HEAD` request) go to the standard `logging` module, under the `riprendi` logger (`riprendi.task`, ...), at the `WARNING` level. With no logging configuration, Python prints them on stderr. To silence them:
