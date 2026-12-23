@@ -1,0 +1,67 @@
+name: macOS arm64
+
+# Tests on macOS arm64 once a day, outside of CI, while GitHub lacks machines for it
+# (https://github.com/actions/runner-images/issues/15291): a job that gets no machine is
+# cancelled after 15 minutes. An issue is opened once macos-latest is reliable again. Then put
+# it back in ci.yml and delete this workflow.
+on:
+  schedule:
+    # In the afternoon in Europe, when machines are the hardest to get.
+    - cron: "23 15 * * *"
+  # Runs started by hand are not counted.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: test (macos-latest)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo test -p riprendi --locked
+
+  availability:
+    name: availability of macos-latest
+    needs: test
+    # Also when the tests failed or never started.
+    if: ${{ always() && github.event_name == 'schedule' }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      issues: write
+    steps:
+      - name: Open an issue if 13 of the last 14 jobs got a machine
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TITLE: macos-latest is available again
+        run: |
+          runs=$(gh api "repos/$GH_REPO/actions/workflows/macos-arm64.yml/runs?event=schedule&per_page=14" --jq '.workflow_runs[].id')
+          total=0 started=0
+          for run in $runs; do
+            # The first attempt only: a job run again until it gets a machine proves nothing.
+            # A job without a machine has no steps. Failed tests still count as a machine.
+            steps=$(gh api "repos/$GH_REPO/actions/runs/$run/attempts/1/jobs" \
+              --jq '[.jobs[] | select(.name == "test (macos-latest)") | .steps | length] | add // 0')
+            total=$((total + 1))
+            if [ "$steps" -gt 0 ]; then started=$((started + 1)); fi
+          done
+          echo "$started of the last $total jobs got a machine" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ "$total" -lt 14 ] || [ "$started" -lt 13 ]; then exit 0; fi
+
+          # Once only, even if the issue has been closed since.
+          known=$(gh issue list --state all --author app/github-actions --limit 100 --json title \
+            --jq 'map(select(.title == env.TITLE)) | length')
+          if [ "$known" -gt 0 ]; then exit 0; fi
+          gh issue create --title "$TITLE" --assignee "$GITHUB_REPOSITORY_OWNER" --body \
+            "$started of the last $total daily jobs got a machine. Put \`macos-latest\` back in \`ci.yml\` instead of \`macos-15-intel\`, and delete \`macos-arm64.yml\`."
